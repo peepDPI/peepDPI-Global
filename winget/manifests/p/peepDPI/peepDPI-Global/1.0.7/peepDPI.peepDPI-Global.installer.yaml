@@ -20,6 +20,6 @@ ReleaseDate: 2026-12-03
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/peepDPI/peepDPI-Global/releases/download/v1.0.7/peepDPI-Global_1.0.7_x64-setup.exe
-    InstallerSha256: 7C4C220FD40A81532B210A99E611628189C6840DE85E82F97D3FCC6C5047E332
+    InstallerSha256: 85225A7F3B924CA95D17B8D44DAD76DA30973FCD4849A5E2633CF9C7964A6451
 ManifestType: installer
 ManifestVersion: 1.6.0

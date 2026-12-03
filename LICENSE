@@ -1,0 +1,65 @@
+peepDPI Global — SOURCE-AVAILABLE / ALL RIGHTS RESERVED LICENSE
+
+Copyright (c) 2026 Emir Can (peepDPI / 1emircanturan)
+Repository: https://github.com/peepDPI/peepDPI-Global
+All Rights Reserved.
+
+================================================================================
+ENGLISH — LICENSE TERMS
+================================================================================
+
+1. SCOPE
+This License governs the peepDPI Global software, including its Rust/Tauri
+backend, React/TypeScript user interface, design, documentation, build scripts,
+brand name ("peepDPI"), logo ("peeplogo"), icons, and compiled release artifacts
+authored by Emir Can (1emircanturan) (collectively, the "Software").
+
+This License does NOT restrict or alter the rights granted under the original
+open-source licenses of bundled third-party components (such as GoodbyeDPI,
+WinDivert, uthash, and getline). See THIRD_PARTY_LICENSES.md and the
+src-tauri/resources/licenses/ directory for their respective licenses.
+
+2. SOURCE-AVAILABLE (VIEW-ONLY) ACCESS
+The source code of the Software is published publicly solely for transparency,
+personal reading, and security auditing ("Source-Available"). Public access to
+the source code does NOT grant an open-source license or transfer any copyright,
+trademark, or usage rights beyond what is explicitly stated in Section 3.
+
+3. PERMITTED USE
+Subject to full compliance with this License, you are granted a limited,
+revocable, non-exclusive, non-transferable permission ONLY to:
+  (a) View and inspect the source code in the official repository for
+      transparency and security verification; and
+  (b) Download and run official, unmodified release binaries exclusively from
+      https://github.com/peepDPI/peepDPI-Global/releases strictly for your own
+      personal, non-commercial use.
+
+4. STRICTLY PROHIBITED USES
+Without prior explicit WRITTEN permission from the Copyright Holder, you may NOT:
+  (a) COPY OR REPRODUCE: Copy, duplicate, or extract any portion of the
+      Software's source code, UI design, logo, or assets into another project;
+  (b) DISTRIBUTE OR REDISTRIBUTE: Distribute, redistribute, re-upload, mirror,
+      host, share modified packages, or publish the Software (in source or
+      binary form) on any website, repository, file host, or platform;
+  (c) COMMERCIAL USE: Use the Software, its code, its binaries, or its branding
+      for any commercial activity, profit, paid service, subscription,
+      ad-monetized distribution, or bundling inside commercial products;
+  (d) MODIFY OR CREATE DERIVATIVE WORKS: Create, publish, or distribute
+      modified versions, forks for redistribution, rebrands, or derivative
+      works based on the Software;
+  (e) REMOVE NOTICES: Remove, obscure, or alter any copyright notice, license
+      file, trademark, logo, or attribution included in the Software.
+
+5. RESERVATION OF RIGHTS
+All rights not expressly granted herein are strictly reserved by the Copyright
+Holder, Emir Can (1emircanturan). Unauthorized copying, redistribution,
+modification, or commercial exploitation constitutes copyright infringement and
+will be subject to DMCA takedowns and legal action under applicable laws.
+
+6. DISCLAIMER OF WARRANTY & LIABILITY
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY ARISING FROM THE
+USE OF THE SOFTWARE. ALL LEGAL RESPONSIBILITY ARISING FROM USING THIS SOFTWARE
+RESTS SOLELY WITH THE END USER.

@@ -1,0 +1,2557 @@
+mod bug_report;
+mod hotkey;
+mod models;
+mod notifications;
+mod profiles;
+mod state;
+mod system;
+mod tray_icons;
+mod updater;
+
+use chrono::Utc;
+use models::{
+    AppSettings, AppStatus, BugReportBuildResult, BugReportSubmission, BugReportSuggestion,
+    ConnectionProbeResult, CustomProfile, DefenderExclusionStatus, DiagnosticsReport,
+    DnsBenchmarkEntry, DnsPreset, DohStatus, EmergencyRecoveryReport, GithubRelease,
+    IspDetectionResult, LogEntry, NetworkAdapterInfo, Profile, ProfileTestResult,
+    RecoveryStepResult, SettingsBackupEnvelope, UpdateCheckResult, WindowBounds,
+};
+use profiles::{
+    blacklist_file_path, build_profile_args, default_profile_id, find_profile_in,
+    format_args_preview, get_all_profiles, get_builtin_profiles, get_dns_presets, sanitize_domain,
+    save_settings, sync_blacklist_file, validate_custom_args,
+};
+use state::AppState;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::time::Duration;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, RunEvent, State, WebviewWindow,
+    WindowEvent,
+};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tray_icons::TrayVisualState;
+
+const TRAY_ID: &str = "peepdpi-tray";
+const MAX_WATCHDOG_RETRIES: u32 = 5;
+static LAST_TRAY_VISUAL: AtomicU8 = AtomicU8::new(255);
+static WINDOW_BOUNDS_SAVE_GEN: AtomicU64 = AtomicU64::new(0);
+static LAST_NOTIFIED_UPDATE: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+    std::sync::OnceLock::new();
+
+fn notify_if_allowed(
+    state: &AppState,
+    kind: &str,
+    title: impl Into<String>,
+    body: impl Into<String>,
+) {
+    let settings = state.settings.lock().unwrap().clone();
+    if !settings.notifications_enabled {
+        return;
+    }
+    let allowed = match kind {
+        "watchdog" => settings.notify_on_watchdog,
+        "disconnect" => settings.notify_on_disconnect,
+        "update" => settings.notify_on_update,
+        _ => true,
+    };
+    if allowed {
+        notifications::notify_async(title, body);
+    }
+}
+
+fn apply_tray_visual_icon(app: &AppHandle, state: TrayVisualState, force: bool) {
+    let code = match state {
+        TrayVisualState::Inactive => 0,
+        TrayVisualState::Active => 1,
+        TrayVisualState::Testing => 2,
+    };
+    if !force && LAST_TRAY_VISUAL.load(Ordering::SeqCst) == code {
+        return;
+    }
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return;
+    };
+    if let Some(icon) = tray_icons::icon_for_state(state) {
+        if tray.set_icon(Some(icon)).is_ok() {
+            LAST_TRAY_VISUAL.store(code, Ordering::SeqCst);
+        }
+    }
+}
+
+fn rebuild_tray_menu(app: &AppHandle, is_active: bool, active_label: Option<&str>) {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return;
+    };
+
+    let is_testing = app
+        .try_state::<AppState>()
+        .map(|s| s.testing.load(Ordering::SeqCst))
+        .unwrap_or(false);
+
+    let visual = if is_testing {
+        TrayVisualState::Testing
+    } else if is_active {
+        TrayVisualState::Active
+    } else {
+        TrayVisualState::Inactive
+    };
+    apply_tray_visual_icon(app, visual, false);
+
+    let settings = app
+        .try_state::<AppState>()
+        .map(|s| s.settings.lock().unwrap().clone())
+        .unwrap_or_default();
+
+    let all_profiles = get_all_profiles(&settings.custom_profiles);
+    let selected_profile = all_profiles
+        .iter()
+        .find(|p| p.id == settings.selected_profile_id);
+    let display_label = active_label
+        .or_else(|| selected_profile.map(|p| p.short_label.as_str()))
+        .unwrap_or("Standart TR");
+
+    let tip = if is_testing {
+        "peepDPI — Otomatik Profil Testi Sürüyor...".to_string()
+    } else if is_active {
+        format!("peepDPI — Bağlı ({display_label})")
+    } else {
+        format!("peepDPI — Bağlı Değil ({display_label})")
+    };
+    let _ = tray.set_tooltip(Some(&tip));
+
+    let Ok(menu) = Menu::new(app) else {
+        return;
+    };
+
+    let status_text = if is_active {
+        format!("● Aktif: {display_label}")
+    } else {
+        format!("○ Pasif — {display_label}")
+    };
+
+    if let Ok(status_item) = MenuItem::with_id(app, "status_lbl", status_text, false, None::<&str>)
+    {
+        let _ = menu.append(&status_item);
+    }
+    if let Ok(sep1) = PredefinedMenuItem::separator(app) {
+        let _ = menu.append(&sep1);
+    }
+    if let Ok(show_item) = MenuItem::with_id(app, "show", "Pencereyi Göster", true, None::<&str>) {
+        let _ = menu.append(&show_item);
+    }
+    let toggle_label = if is_active {
+        "Anlık Modu Durdur"
+    } else {
+        "Anlık Modu Başlat"
+    };
+    if let Ok(toggle_item) = MenuItem::with_id(app, "toggle", toggle_label, true, None::<&str>) {
+        let _ = menu.append(&toggle_item);
+    }
+
+    if let Ok(profile_submenu) = Submenu::new(app, "Profil Seç", true) {
+        for p in &all_profiles {
+            let prefix = if p.id == settings.selected_profile_id {
+                "✓ "
+            } else {
+                "   "
+            };
+            if let Ok(item) = MenuItem::with_id(
+                app,
+                format!("profile::{}", p.id),
+                format!("{prefix}{}", p.short_label),
+                true,
+                None::<&str>,
+            ) {
+                let _ = profile_submenu.append(&item);
+            }
+        }
+        let _ = menu.append(&profile_submenu);
+    }
+
+    if let Ok(sep2) = PredefinedMenuItem::separator(app) {
+        let _ = menu.append(&sep2);
+    }
+    if let Ok(quit_item) = MenuItem::with_id(app, "quit", "Durdur ve Çıkış", true, None::<&str>) {
+        let _ = menu.append(&quit_item);
+    }
+
+    let _ = tray.set_menu(Some(menu));
+}
+
+async fn refresh_process_liveness(state: &AppState, app: &AppHandle) {
+    let mut proc_guard = state.process.lock().await;
+    if let Some(ref mut child) = proc_guard.child {
+        if let Ok(Some(exit_status)) = child.try_wait() {
+            let code_str = exit_status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "bilinmiyor".into());
+            proc_guard.child = None;
+            proc_guard.pid = None;
+            proc_guard.active_profile_id = None;
+            proc_guard.active_command = None;
+            proc_guard.started_at = None;
+            drop(proc_guard);
+            state.push_log(
+                app,
+                "warn",
+                "Motor",
+                format!("goodbyedpi.exe süreci sonlandı (çıkış kodu: {code_str})."),
+            );
+            let watchdog_on = state.settings.lock().unwrap().watchdog_enabled;
+            if !watchdog_on {
+                notify_if_allowed(
+                    state,
+                    "disconnect",
+                    "peepDPI Bağlantısı Kesildi",
+                    format!("Motor beklenmedik şekilde sonlandı (çıkış kodu: {code_str})."),
+                );
+            }
+            rebuild_tray_menu(app, false, None);
+        }
+    }
+}
+
+async fn build_status(app: &AppHandle, state: &AppState) -> AppStatus {
+    refresh_process_liveness(state, app).await;
+    let proc_guard = state.process.lock().await;
+    let instant_running = proc_guard.child.is_some();
+    let instant_pid = proc_guard.pid;
+    let active_profile_id = proc_guard.active_profile_id.clone();
+    let active_command = proc_guard.active_command.clone();
+    let started_at = proc_guard.started_at;
+    let watchdog_restarts = proc_guard.watchdog_restarts;
+    drop(proc_guard);
+
+    let (service, autostart_enabled) = tokio::task::spawn_blocking(|| {
+        (system::query_service_status(), system::is_autostart_enabled())
+    })
+    .await
+    .unwrap_or_default();
+
+    let bin_dir = system::resolve_binary_dir(app, state.arch);
+    let binaries_ok = bin_dir.is_some();
+    let testing = state.testing.load(Ordering::SeqCst);
+
+    let visual = if testing {
+        TrayVisualState::Testing
+    } else if instant_running || service.running {
+        TrayVisualState::Active
+    } else {
+        TrayVisualState::Inactive
+    };
+    apply_tray_visual_icon(app, visual, false);
+
+    let hk = hotkey::current_status();
+
+    AppStatus {
+        is_admin: state.is_admin,
+        arch: state.arch.to_string(),
+        instant_running,
+        instant_pid,
+        active_profile_id,
+        active_command,
+        started_at,
+        service,
+        binary_dir: bin_dir.map(|p| p.display().to_string()),
+        binaries_ok,
+        testing,
+        autostart_enabled,
+        watchdog_restarts,
+        hotkey_registered: hk.registered,
+        hotkey_shortcut: hk.shortcut,
+        hotkey_error: hk.error,
+        is_store_build: cfg!(feature = "store"),
+        edition: if cfg!(feature = "global") {
+            "global".into()
+        } else {
+            "turkey".into()
+        },
+    }
+}
+
+async fn stop_instant_internal(
+    app: &AppHandle,
+    state: &AppState,
+    clear_desired: bool,
+) -> Result<bool, String> {
+    let mut proc_guard = state.process.lock().await;
+    if clear_desired {
+        proc_guard.desired_running = false;
+        proc_guard.desired_profile_id = None;
+        proc_guard.watchdog_restarts = 0;
+    }
+    if let Some(mut child) = proc_guard.child.take() {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        proc_guard.pid = None;
+        proc_guard.active_profile_id = None;
+        proc_guard.active_command = None;
+        proc_guard.started_at = None;
+        drop(proc_guard);
+        state.push_log(app, "info", "Motor", "Anlık GoodbyeDPI süreci durduruldu.");
+        rebuild_tray_menu(app, false, None);
+        Ok(true)
+    } else {
+        drop(proc_guard);
+        if clear_desired {
+            rebuild_tray_menu(app, false, None);
+        }
+        Ok(false)
+    }
+}
+
+async fn start_instant_internal(
+    app: &AppHandle,
+    state: &AppState,
+    profile_id: &str,
+    from_watchdog: bool,
+) -> Result<AppStatus, String> {
+    if !state.is_admin {
+        let msg = "Anlık modu başlatmak için Yönetici yetkisi gereklidir.";
+        state.push_log(app, "error", "Yetki", msg);
+        return Err(msg.into());
+    }
+
+    let settings = state.settings.lock().unwrap().clone();
+    let profile = find_profile_in(profile_id, &settings.custom_profiles)
+        .ok_or_else(|| format!("Geçersiz profil ID: {profile_id}"))?;
+    let bin_dir = system::resolve_binary_dir(app, state.arch).ok_or_else(|| {
+        "goodbyedpi.exe veya WinDivert dosyaları bulunamadı. Antivirüs karantinasını kontrol edin."
+            .to_string()
+    })?;
+
+    // Avoid WinDivert conflict if Windows service is running
+    let svc_status = tokio::task::spawn_blocking(system::query_service_status)
+        .await
+        .unwrap_or_default();
+    if svc_status.running {
+        state.push_log(
+            app,
+            "warn",
+            "Servis",
+            "Çalışan GoodbyeDPI Windows servisi tespit edildi; çakışmayı önlemek için geçici olarak durduruluyor...",
+        );
+        let _ = tokio::task::spawn_blocking(system::stop_existing_service).await;
+        tokio::time::sleep(Duration::from_millis(350)).await;
+    }
+
+    // Stop any previous instant process
+    let _ = stop_instant_internal(app, state, !from_watchdog).await;
+
+    let bl_path = sync_blacklist_file(
+        settings.blacklist_enabled,
+        &settings.blacklist_domains,
+        false,
+    )?;
+
+    let args = build_profile_args(
+        &profile,
+        &settings.dns_preset_id,
+        &settings.custom_dns,
+        settings.force_dns_redir,
+        bl_path.as_deref(),
+    );
+
+    let exe_path = bin_dir.join("goodbyedpi.exe");
+    let cmd_preview = format!("goodbyedpi.exe {}", format_args_preview(&args));
+
+    state.push_log(
+        app,
+        "info",
+        if from_watchdog { "Watchdog" } else { "Motor" },
+        format!("Başlatılıyor [{}]: {}", profile.short_label, cmd_preview),
+    );
+
+    let mut cmd = system::hidden_tokio_command(&exe_path.to_string_lossy());
+    cmd.current_dir(&bin_dir)
+        .args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("goodbyedpi.exe başlatılamadı: {e}"))?;
+
+    let pid = child.id();
+
+    // Stream stdout
+    if let Some(stdout) = child.stdout.take() {
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let clean = line.trim();
+                if !clean.is_empty() {
+                    if let Some(st) = app_clone.try_state::<AppState>() {
+                        st.push_log(&app_clone, "proc", "GoodbyeDPI", clean.to_string());
+                    }
+                }
+            }
+        });
+    }
+
+    // Stream stderr
+    if let Some(stderr) = child.stderr.take() {
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let clean = line.trim();
+                if !clean.is_empty() {
+                    if let Some(st) = app_clone.try_state::<AppState>() {
+                        st.push_log(&app_clone, "warn", "GoodbyeDPI", clean.to_string());
+                    }
+                }
+            }
+        });
+    }
+
+    // Wait briefly to catch immediate WinDivert startup failure
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    if let Ok(Some(exit_status)) = child.try_wait() {
+        let code = exit_status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "bilinmiyor".into());
+        let msg = format!(
+            "goodbyedpi.exe hemen kapandı (kod: {code}). WinDivert çakışması, geçersiz parametre veya antivirüs engeli olabilir."
+        );
+        state.push_log(app, "error", "Motor", &msg);
+        return Err(msg);
+    }
+
+    {
+        let mut proc_guard = state.process.lock().await;
+        proc_guard.child = Some(child);
+        proc_guard.pid = pid;
+        proc_guard.active_profile_id = Some(profile.id.clone());
+        proc_guard.active_command = Some(cmd_preview);
+        proc_guard.started_at = Some(Utc::now().timestamp_millis());
+        proc_guard.desired_running = true;
+        proc_guard.desired_profile_id = Some(profile.id.clone());
+        if !from_watchdog {
+            proc_guard.watchdog_restarts = 0;
+        }
+    }
+
+    state.push_log(
+        app,
+        "success",
+        if from_watchdog { "Watchdog" } else { "Motor" },
+        format!(
+            "Bağlantı aktif — {} (PID: {}){}",
+            profile.name,
+            pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
+            if bl_path.is_some() {
+                " [Domain Listesi Aktif]"
+            } else {
+                ""
+            }
+        ),
+    );
+    rebuild_tray_menu(app, true, Some(&profile.short_label));
+
+    let status = build_status(app, state).await;
+    let _ = app.emit("status-changed", &status);
+    Ok(status)
+}
+
+#[tauri::command]
+fn get_profiles(state: State<'_, AppState>) -> Vec<Profile> {
+    let settings = state.settings.lock().unwrap();
+    get_all_profiles(&settings.custom_profiles)
+}
+
+#[tauri::command]
+fn get_dns_presets_cmd() -> Vec<DnsPreset> {
+    get_dns_presets()
+}
+
+#[tauri::command]
+fn get_settings(state: State<'_, AppState>) -> AppSettings {
+    state.settings.lock().unwrap().clone()
+}
+
+#[tauri::command]
+async fn update_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut settings: AppSettings,
+) -> Result<AppSettings, String> {
+    if settings.hotkey_enabled {
+        let (_, _, canonical) = hotkey::parse_shortcut(&settings.hotkey_shortcut)?;
+        settings.hotkey_shortcut = canonical;
+    }
+
+    let prev = state.settings.lock().unwrap().clone();
+    let hotkey_changed = prev.hotkey_enabled != settings.hotkey_enabled
+        || prev.hotkey_shortcut != settings.hotkey_shortcut;
+
+    save_settings(&settings)?;
+    *state.settings.lock().unwrap() = settings.clone();
+
+    if hotkey_changed {
+        let hk_status =
+            hotkey::update_hotkey(settings.hotkey_enabled, settings.hotkey_shortcut.clone());
+        if let Some(err) = hk_status.error {
+            state.push_log(&app, "warn", "Kısayol", err);
+        } else if hk_status.registered {
+            state.push_log(
+                &app,
+                "success",
+                "Kısayol",
+                format!("Global kısayol etkinleştirildi: {}", hk_status.shortcut),
+            );
+        } else {
+            state.push_log(&app, "info", "Kısayol", "Global kısayol kapatıldı.");
+        }
+    }
+
+    let is_active = state
+        .process
+        .try_lock()
+        .map(|g| g.child.is_some())
+        .unwrap_or(false);
+    rebuild_tray_menu(&app, is_active, None);
+    let _ = app.emit("settings-changed", &settings);
+    if hotkey_changed {
+        let status = build_status(&app, &state).await;
+        let _ = app.emit("status-changed", &status);
+    }
+    state.push_log(&app, "info", "Ayarlar", "Uygulama ayarları kaydedildi.");
+    Ok(settings)
+}
+
+#[tauri::command]
+async fn send_test_notification(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(|| {
+        notifications::send_windows_toast(
+            "peepDPI Masaüstü Bildirimi",
+            "Bildirimler aktif! Watchdog, bağlantı kopması ve güncelleme uyarıları burada görünür.",
+        )
+    })
+    .await
+    .map_err(|e| format!("Görev hatası: {e}"))??;
+    state.push_log(
+        &app,
+        "success",
+        "Bildirim",
+        "Test masaüstü bildirimi Windows bildirim merkezine gönderildi.",
+    );
+    Ok("Test bildirimi gönderildi.".into())
+}
+
+fn parse_and_sanitize_settings_backup(
+    raw_json: &str,
+    existing_bounds: Option<WindowBounds>,
+) -> Result<AppSettings, String> {
+    let trimmed = raw_json.trim().trim_start_matches('\u{feff}');
+    if trimmed.is_empty() {
+        return Err("Yedek dosyası boş.".into());
+    }
+
+    let mut imported = if let Ok(env) = serde_json::from_str::<SettingsBackupEnvelope>(trimmed) {
+        env.settings
+    } else if let Ok(direct) = serde_json::from_str::<AppSettings>(trimmed) {
+        direct
+    } else {
+        return Err(
+            "Geçersiz peepDPI yedek dosyası formatı. Lütfen geçerli bir JSON yedeği seçin.".into(),
+        );
+    };
+
+    // Sanitize custom profiles (security validation)
+    let mut clean_profiles: Vec<CustomProfile> = Vec::new();
+    for mut cp in imported.custom_profiles {
+        let name = cp.name.trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let validated = validate_custom_args(&cp.args)?;
+        cp.name = name;
+        cp.args = validated.join(" ");
+        if cp.short_label.trim().is_empty() {
+            cp.short_label = cp.name.chars().take(16).collect();
+        } else {
+            cp.short_label = cp.short_label.trim().to_string();
+        }
+        cp.description = cp.description.trim().to_string();
+        if cp.id.trim().is_empty() {
+            cp.id = format!("custom_{}", clean_profiles.len() + 1);
+        }
+        clean_profiles.push(cp);
+    }
+    imported.custom_profiles = clean_profiles;
+
+    // Sanitize blacklist domains
+    let mut clean_domains: Vec<String> = imported
+        .blacklist_domains
+        .iter()
+        .filter_map(|d| sanitize_domain(d))
+        .collect();
+    clean_domains.sort();
+    clean_domains.dedup();
+    imported.blacklist_domains = clean_domains;
+
+    // Validate selected profile exists in built-ins or imported custom profiles
+    if find_profile_in(&imported.selected_profile_id, &imported.custom_profiles).is_none() {
+        imported.selected_profile_id = default_profile_id().into();
+    }
+
+    // Validate theme, language & run mode
+    if !matches!(imported.theme.as_str(), "dark" | "light" | "system") {
+        imported.theme = "dark".into();
+    }
+    if !matches!(imported.language.as_str(), "system" | "tr" | "en") {
+        imported.language = if cfg!(feature = "global") {
+            "en".into()
+        } else {
+            "system".into()
+        };
+    }
+    if !matches!(imported.run_mode.as_str(), "instant" | "service") {
+        imported.run_mode = "instant".into();
+    }
+
+    // Validate global hotkey shortcut
+    if let Ok((_, _, canonical)) = hotkey::parse_shortcut(&imported.hotkey_shortcut) {
+        imported.hotkey_shortcut = canonical;
+    } else {
+        imported.hotkey_shortcut = "Ctrl+Alt+P".into();
+    }
+
+    imported.onboarding_completed = true;
+    if imported.window_bounds.is_none() {
+        imported.window_bounds = existing_bounds;
+    }
+
+    Ok(imported)
+}
+
+#[tauri::command]
+fn export_settings_json(state: State<'_, AppState>) -> Result<String, String> {
+    let settings = state.settings.lock().unwrap().clone();
+    let envelope = SettingsBackupEnvelope {
+        format: "peepdpi-backup-v1".into(),
+        app_version: updater::CURRENT_VERSION.to_string(),
+        exported_at: Utc::now().to_rfc3339(),
+        settings,
+    };
+    serde_json::to_string_pretty(&envelope)
+        .map_err(|e| format!("Yedek JSON oluşturulamadı: {e}"))
+}
+
+#[tauri::command]
+async fn import_settings_json(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    json_text: String,
+) -> Result<AppSettings, String> {
+    let existing_bounds = state.settings.lock().unwrap().window_bounds.clone();
+    let imported = parse_and_sanitize_settings_backup(&json_text, existing_bounds)?;
+
+    save_settings(&imported)?;
+    *state.settings.lock().unwrap() = imported.clone();
+
+    let _ = hotkey::update_hotkey(imported.hotkey_enabled, imported.hotkey_shortcut.clone());
+    let is_active = state
+        .process
+        .try_lock()
+        .map(|g| g.child.is_some())
+        .unwrap_or(false);
+    rebuild_tray_menu(&app, is_active, None);
+
+    let _ = app.emit("settings-changed", &imported);
+    let status = build_status(&app, &state).await;
+    let _ = app.emit("status-changed", &status);
+    state.push_log(
+        &app,
+        "success",
+        "Ayarlar",
+        format!(
+            "Ayarlar yedekten geri yüklendi ({} özel profil, {} Blacklist kaydı).",
+            imported.custom_profiles.len(),
+            imported.blacklist_domains.len()
+        ),
+    );
+    Ok(imported)
+}
+
+#[tauri::command]
+async fn reset_settings_to_default(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AppSettings, String> {
+    let existing_bounds = state.settings.lock().unwrap().window_bounds.clone();
+    let mut defaults = AppSettings::default();
+    defaults.onboarding_completed = true;
+    defaults.window_bounds = existing_bounds;
+
+    save_settings(&defaults)?;
+    *state.settings.lock().unwrap() = defaults.clone();
+
+    let _ = hotkey::update_hotkey(defaults.hotkey_enabled, defaults.hotkey_shortcut.clone());
+    let is_active = state
+        .process
+        .try_lock()
+        .map(|g| g.child.is_some())
+        .unwrap_or(false);
+    rebuild_tray_menu(&app, is_active, None);
+
+    let _ = app.emit("settings-changed", &defaults);
+    let status = build_status(&app, &state).await;
+    let _ = app.emit("status-changed", &status);
+    state.push_log(
+        &app,
+        "warn",
+        "Ayarlar",
+        "Tüm uygulama ayarları fabrika varsayılanlarına sıfırlandı.",
+    );
+    Ok(defaults)
+}
+
+#[tauri::command]
+fn save_custom_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut profile: CustomProfile,
+) -> Result<AppSettings, String> {
+    let name = profile.name.trim().to_string();
+    if name.is_empty() {
+        return Err("Profil adı boş olamaz.".into());
+    }
+    let validated_args = validate_custom_args(&profile.args)?;
+    profile.name = name;
+    profile.args = validated_args.join(" ");
+    if profile.short_label.trim().is_empty() {
+        profile.short_label = profile.name.chars().take(16).collect();
+    } else {
+        profile.short_label = profile.short_label.trim().to_string();
+    }
+    profile.description = profile.description.trim().to_string();
+    if profile.id.trim().is_empty() {
+        profile.id = format!("custom_{}", Utc::now().timestamp_millis());
+    }
+
+    let updated = {
+        let mut settings = state.settings.lock().unwrap();
+        if let Some(existing) = settings
+            .custom_profiles
+            .iter_mut()
+            .find(|p| p.id == profile.id)
+        {
+            *existing = profile.clone();
+        } else {
+            settings.custom_profiles.push(profile.clone());
+        }
+        settings.selected_profile_id = profile.id.clone();
+        save_settings(&settings)?;
+        settings.clone()
+    };
+
+    let is_active = state
+        .process
+        .try_lock()
+        .map(|g| g.child.is_some())
+        .unwrap_or(false);
+    rebuild_tray_menu(&app, is_active, None);
+    let _ = app.emit("settings-changed", &updated);
+    state.push_log(
+        &app,
+        "success",
+        "Profil",
+        format!("Özel profil kaydedildi: {}", profile.name),
+    );
+    Ok(updated)
+}
+
+#[tauri::command]
+fn delete_custom_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<AppSettings, String> {
+    let updated = {
+        let mut settings = state.settings.lock().unwrap();
+        let before = settings.custom_profiles.len();
+        settings.custom_profiles.retain(|p| p.id != profile_id);
+        if settings.custom_profiles.len() == before {
+            return Err("Silinecek özel profil bulunamadı.".into());
+        }
+        if settings.selected_profile_id == profile_id {
+            settings.selected_profile_id = default_profile_id().into();
+        }
+        save_settings(&settings)?;
+        settings.clone()
+    };
+
+    let is_active = state
+        .process
+        .try_lock()
+        .map(|g| g.child.is_some())
+        .unwrap_or(false);
+    rebuild_tray_menu(&app, is_active, None);
+    let _ = app.emit("settings-changed", &updated);
+    state.push_log(&app, "info", "Profil", "Özel profil silindi.");
+    Ok(updated)
+}
+
+#[tauri::command]
+fn preview_command(state: State<'_, AppState>, profile_id: String) -> Result<String, String> {
+    let settings = state.settings.lock().unwrap().clone();
+    let profile = find_profile_in(&profile_id, &settings.custom_profiles)
+        .ok_or("Profil bulunamadı.")?;
+    let has_valid_domains = settings
+        .blacklist_domains
+        .iter()
+        .any(|d| sanitize_domain(d).is_some());
+    let bl_path = if settings.blacklist_enabled && has_valid_domains {
+        Some(blacklist_file_path(settings.run_mode == "service"))
+    } else {
+        None
+    };
+
+    let args = build_profile_args(
+        &profile,
+        &settings.dns_preset_id,
+        &settings.custom_dns,
+        settings.force_dns_redir,
+        bl_path.as_deref(),
+    );
+    Ok(format!("goodbyedpi.exe {}", format_args_preview(&args)))
+}
+
+#[tauri::command]
+async fn get_status(app: AppHandle, state: State<'_, AppState>) -> Result<AppStatus, String> {
+    Ok(build_status(&app, &state).await)
+}
+
+#[tauri::command]
+async fn start_instant(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    profile_id: Option<String>,
+) -> Result<AppStatus, String> {
+    let pid = profile_id
+        .unwrap_or_else(|| state.settings.lock().unwrap().selected_profile_id.clone());
+    start_instant_internal(&app, &state, &pid, false).await
+}
+
+#[tauri::command]
+async fn stop_instant(app: AppHandle, state: State<'_, AppState>) -> Result<AppStatus, String> {
+    let _ = stop_instant_internal(&app, &state, true).await?;
+    let status = build_status(&app, &state).await;
+    let _ = app.emit("status-changed", &status);
+    Ok(status)
+}
+
+#[tauri::command]
+async fn install_service(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    profile_id: Option<String>,
+) -> Result<AppStatus, String> {
+    if !state.is_admin {
+        let msg = "Windows servisi kurmak için Yönetici yetkisi gereklidir.";
+        state.push_log(&app, "error", "Servis", msg);
+        return Err(msg.into());
+    }
+
+    let settings = state.settings.lock().unwrap().clone();
+    let pid = profile_id.unwrap_or_else(|| settings.selected_profile_id.clone());
+    let profile = find_profile_in(&pid, &settings.custom_profiles)
+        .ok_or("Seçilen profil bulunamadı.")?;
+    let src_dir = system::resolve_binary_dir(&app, state.arch)
+        .ok_or("goodbyedpi.exe ve WinDivert dosyaları bulunamadı.")?;
+
+    // Stop instant mode before installing Windows service
+    let _ = stop_instant_internal(&app, &state, true).await;
+
+    let bl_path = sync_blacklist_file(
+        settings.blacklist_enabled,
+        &settings.blacklist_domains,
+        true,
+    )?;
+
+    let args = build_profile_args(
+        &profile,
+        &settings.dns_preset_id,
+        &settings.custom_dns,
+        settings.force_dns_redir,
+        bl_path.as_deref(),
+    );
+
+    let arch = state.arch;
+    let profile_name = profile.short_label.clone();
+    let notes = tokio::task::spawn_blocking(move || {
+        let _ = system::stop_existing_service();
+        let staged_dir = system::stage_service_binaries(&src_dir, arch);
+        let exe_path = staged_dir.join("goodbyedpi.exe");
+        system::install_and_start_service(&exe_path, &args, &profile_name)
+    })
+    .await
+    .map_err(|e| format!("Görev hatası: {e}"))??;
+
+    for note in notes {
+        state.push_log(&app, "success", "Servis", note);
+    }
+
+    let status = build_status(&app, &state).await;
+    rebuild_tray_menu(&app, status.service.running, Some("Windows Servisi"));
+    let _ = app.emit("status-changed", &status);
+    Ok(status)
+}
+
+#[tauri::command]
+async fn start_service(app: AppHandle, state: State<'_, AppState>) -> Result<AppStatus, String> {
+    if !state.is_admin {
+        return Err("Servisi başlatmak için Yönetici yetkisi gereklidir.".into());
+    }
+    let _ = stop_instant_internal(&app, &state, true).await;
+    let msg = tokio::task::spawn_blocking(system::start_existing_service)
+        .await
+        .map_err(|e| format!("Görev hatası: {e}"))??;
+    state.push_log(&app, "success", "Servis", msg);
+    let status = build_status(&app, &state).await;
+    rebuild_tray_menu(&app, status.service.running, Some("Windows Servisi"));
+    let _ = app.emit("status-changed", &status);
+    Ok(status)
+}
+
+#[tauri::command]
+async fn stop_service(app: AppHandle, state: State<'_, AppState>) -> Result<AppStatus, String> {
+    if !state.is_admin {
+        return Err("Servisi durdurmak için Yönetici yetkisi gereklidir.".into());
+    }
+    let msg = tokio::task::spawn_blocking(system::stop_existing_service)
+        .await
+        .map_err(|e| format!("Görev hatası: {e}"))??;
+    state.push_log(&app, "info", "Servis", msg);
+    let status = build_status(&app, &state).await;
+    rebuild_tray_menu(&app, status.instant_running, None);
+    let _ = app.emit("status-changed", &status);
+    Ok(status)
+}
+
+#[tauri::command]
+async fn remove_service(app: AppHandle, state: State<'_, AppState>) -> Result<AppStatus, String> {
+    if !state.is_admin {
+        return Err("Servisleri kaldırmak için Yönetici yetkisi gereklidir.".into());
+    }
+    let _ = stop_instant_internal(&app, &state, true).await;
+    let notes = tokio::task::spawn_blocking(system::remove_all_services)
+        .await
+        .map_err(|e| format!("Görev hatası: {e}"))??;
+    for note in notes {
+        state.push_log(&app, "info", "Servis", note);
+    }
+    let status = build_status(&app, &state).await;
+    rebuild_tray_menu(&app, false, None);
+    let _ = app.emit("status-changed", &status);
+    Ok(status)
+}
+
+#[tauri::command]
+async fn set_autostart_enabled(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<AppStatus, String> {
+    if !state.is_admin {
+        return Err("Başlangıç görevi ayarlamak için Yönetici yetkisi gereklidir.".into());
+    }
+    let msg = tokio::task::spawn_blocking(move || system::set_autostart_enabled(enabled))
+        .await
+        .map_err(|e| format!("Görev hatası: {e}"))??;
+    state.push_log(&app, "success", "Başlangıç", msg);
+    let status = build_status(&app, &state).await;
+    let _ = app.emit("status-changed", &status);
+    Ok(status)
+}
+
+#[tauri::command]
+fn get_logs(state: State<'_, AppState>) -> Vec<LogEntry> {
+    state.snapshot_logs()
+}
+
+#[tauri::command]
+fn clear_logs(state: State<'_, AppState>) {
+    state.clear_logs();
+}
+
+#[tauri::command]
+fn relaunch_as_admin(app: AppHandle) -> Result<(), String> {
+    system::relaunch_as_admin()?;
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+async fn test_connection(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<ConnectionProbeResult, String> {
+    state.push_log(
+        &app,
+        "info",
+        "Bağlantı Testi",
+        format!("Hedef test ediliyor: {url}"),
+    );
+    let res = system::probe_url(&url, 5500).await;
+    state.push_log(
+        &app,
+        if res.ok { "success" } else { "warn" },
+        "Bağlantı Testi",
+        format!("{} -> {}", res.url, res.detail),
+    );
+    Ok(res)
+}
+
+#[tauri::command]
+async fn run_auto_profile_test(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    target_urls: Vec<String>,
+    include_custom_profiles: Option<bool>,
+) -> Result<Vec<ProfileTestResult>, String> {
+    if !state.is_admin {
+        return Err("Otomatik profil testi için Yönetici yetkisi gereklidir.".into());
+    }
+    if state.testing.swap(true, Ordering::SeqCst) {
+        return Err("Zaten devam eden bir profil testi var.".into());
+    }
+    state.cancel_test.store(false, Ordering::SeqCst);
+    rebuild_tray_menu(&app, false, None);
+
+    let mut clean_targets: Vec<String> = Vec::new();
+    for raw in target_urls {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let normalized = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            trimmed.to_string()
+        } else {
+            format!("https://{trimmed}")
+        };
+        if !clean_targets
+            .iter()
+            .any(|u| u.eq_ignore_ascii_case(&normalized))
+        {
+            clean_targets.push(normalized);
+        }
+        if clean_targets.len() >= 8 {
+            break;
+        }
+    }
+    if clean_targets.is_empty() {
+        clean_targets.push("https://discord.com".into());
+    }
+
+    let settings = state.settings.lock().unwrap().clone();
+    let use_custom = include_custom_profiles.unwrap_or(true);
+    let all_profiles = if use_custom {
+        get_all_profiles(&settings.custom_profiles)
+    } else {
+        get_builtin_profiles()
+    };
+
+    let bin_dir = match system::resolve_binary_dir(&app, state.arch) {
+        Some(dir) => dir,
+        None => {
+            state.testing.store(false, Ordering::SeqCst);
+            rebuild_tray_menu(&app, false, None);
+            return Err("goodbyedpi.exe ve WinDivert dosyaları bulunamadı.".into());
+        }
+    };
+
+    let _ = stop_instant_internal(&app, &state, true).await;
+    let svc = tokio::task::spawn_blocking(system::query_service_status)
+        .await
+        .unwrap_or_default();
+    if svc.running {
+        state.push_log(
+            &app,
+            "warn",
+            "Otomatik Test",
+            "Test doğruluğu için aktif GoodbyeDPI servisi geçici olarak durduruluyor...",
+        );
+        let _ = tokio::task::spawn_blocking(system::stop_existing_service).await;
+        tokio::time::sleep(Duration::from_millis(450)).await;
+    }
+
+    let total_targets = clean_targets.len();
+    state.push_log(
+        &app,
+        "info",
+        "Otomatik Test",
+        format!(
+            "{} profil, {} hedef ({}) üzerinden test ediliyor...",
+            all_profiles.len(),
+            total_targets,
+            clean_targets.join(", ")
+        ),
+    );
+
+    let mut results: Vec<ProfileTestResult> = all_profiles
+        .iter()
+        .map(|p| ProfileTestResult {
+            profile_id: p.id.clone(),
+            profile_name: p.name.clone(),
+            is_custom: p.is_custom,
+            status: "pending".into(),
+            latency_ms: None,
+            http_status: None,
+            passed_targets: 0,
+            total_targets,
+            target_results: Vec::new(),
+            detail: "Sırada bekliyor".into(),
+        })
+        .collect();
+
+    let _ = app.emit("auto-test-progress", &results);
+
+    for (idx, profile) in all_profiles.iter().enumerate() {
+        if state.cancel_test.load(Ordering::SeqCst) {
+            for r in results.iter_mut().skip(idx) {
+                r.status = "cancelled".into();
+                r.detail = "Kullanıcı tarafından iptal edildi".into();
+            }
+            let _ = app.emit("auto-test-progress", &results);
+            break;
+        }
+
+        results[idx].status = "testing".into();
+        results[idx].detail = format!(
+            "Profil başlatılıyor ve {} hedef paralel test ediliyor...",
+            total_targets
+        );
+        let _ = app.emit("auto-test-progress", &results);
+
+        let args = build_profile_args(
+            profile,
+            &settings.dns_preset_id,
+            &settings.custom_dns,
+            settings.force_dns_redir,
+            None,
+        );
+        let exe_path = bin_dir.join("goodbyedpi.exe");
+
+        let spawn_res = system::hidden_tokio_command(&exe_path.to_string_lossy())
+            .current_dir(&bin_dir)
+            .args(&args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+
+        match spawn_res {
+            Ok(mut child) => {
+                tokio::time::sleep(Duration::from_millis(1150)).await;
+
+                if let Ok(Some(exited)) = child.try_wait() {
+                    results[idx].status = "failed".into();
+                    results[idx].detail = format!(
+                        "Motor hemen kapandı (kod: {:?})",
+                        exited.code().unwrap_or(-1)
+                    );
+                } else {
+                    let mut join_set = tokio::task::JoinSet::new();
+                    for (t_idx, url) in clean_targets.iter().cloned().enumerate() {
+                        join_set.spawn(async move {
+                            let probe = system::probe_url(&url, 5000).await;
+                            (t_idx, probe)
+                        });
+                    }
+
+                    let mut indexed: Vec<(usize, ConnectionProbeResult)> =
+                        Vec::with_capacity(total_targets);
+                    while let Some(res) = join_set.join_next().await {
+                        if let Ok(pair) = res {
+                            indexed.push(pair);
+                        }
+                    }
+                    indexed.sort_by_key(|(i, _)| *i);
+                    let target_results: Vec<ConnectionProbeResult> =
+                        indexed.into_iter().map(|(_, p)| p).collect();
+
+                    let passed_list: Vec<&ConnectionProbeResult> =
+                        target_results.iter().filter(|p| p.ok).collect();
+                    let passed_count = passed_list.len();
+
+                    let avg_latency = if passed_count > 0 {
+                        let sum: u64 = passed_list.iter().filter_map(|p| p.latency_ms).sum();
+                        Some(sum / passed_count as u64)
+                    } else {
+                        None
+                    };
+                    let first_http = passed_list.iter().find_map(|p| p.http_status);
+
+                    let detail = if total_targets == 1 {
+                        target_results
+                            .first()
+                            .map(|p| p.detail.clone())
+                            .unwrap_or_else(|| "Sonuç alınamadı".into())
+                    } else if passed_count == total_targets {
+                        format!(
+                            "{passed_count}/{total_targets} hedefe erişildi · ort. {} ms",
+                            avg_latency.unwrap_or(0)
+                        )
+                    } else if passed_count > 0 {
+                        format!(
+                            "{passed_count}/{total_targets} hedefe erişildi (kısmi) · ort. {} ms",
+                            avg_latency.unwrap_or(0)
+                        )
+                    } else {
+                        format!("0/{total_targets} hedefe ulaşılamadı (DPI engeli veya zaman aşımı)")
+                    };
+
+                    results[idx].status = if passed_count > 0 { "success" } else { "failed" }.into();
+                    results[idx].latency_ms = avg_latency;
+                    results[idx].http_status = first_http;
+                    results[idx].passed_targets = passed_count;
+                    results[idx].total_targets = total_targets;
+                    results[idx].target_results = target_results;
+                    results[idx].detail = detail.clone();
+
+                    state.push_log(
+                        &app,
+                        if passed_count > 0 { "success" } else { "warn" },
+                        "Otomatik Test",
+                        format!("[{}] {}", profile.short_label, detail),
+                    );
+                }
+
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+            Err(e) => {
+                results[idx].status = "failed".into();
+                results[idx].detail = format!("Başlatılamadı: {e}");
+            }
+        }
+
+        let _ = app.emit("auto-test-progress", &results);
+    }
+
+    state.testing.store(false, Ordering::SeqCst);
+    let status = build_status(&app, &state).await;
+    rebuild_tray_menu(&app, status.instant_running || status.service.running, None);
+    let _ = app.emit("status-changed", &status);
+    state.push_log(
+        &app,
+        "info",
+        "Otomatik Test",
+        "Otomatik profil testi tamamlandı.",
+    );
+    Ok(results)
+}
+
+#[tauri::command]
+fn cancel_auto_profile_test(app: AppHandle, state: State<'_, AppState>) {
+    state.cancel_test.store(true, Ordering::SeqCst);
+    state.push_log(
+        &app,
+        "warn",
+        "Otomatik Test",
+        "Test iptal ediliyor, mevcut adımın bitmesi bekleniyor...",
+    );
+}
+
+#[tauri::command]
+async fn get_network_adapters() -> Result<Vec<NetworkAdapterInfo>, String> {
+    tokio::task::spawn_blocking(system::list_network_adapters)
+        .await
+        .map_err(|e| format!("Görev hatası: {e}"))?
+}
+
+#[tauri::command]
+async fn apply_adapter_dns(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    adapter_name: String,
+    primary: String,
+    secondary: Option<String>,
+) -> Result<String, String> {
+    if !state.is_admin {
+        return Err("Adaptör DNS ayarı değiştirmek için Yönetici yetkisi gereklidir.".into());
+    }
+    let msg = tokio::task::spawn_blocking(move || {
+        system::set_adapter_dns(&adapter_name, &primary, secondary.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Görev hatası: {e}"))??;
+    state.push_log(&app, "success", "Adaptör DNS", &msg);
+    Ok(msg)
+}
+
+#[tauri::command]
+async fn reset_adapter_dns(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    adapter_name: String,
+) -> Result<String, String> {
+    if !state.is_admin {
+        return Err("Adaptör DNS ayarı sıfırlamak için Yönetici yetkisi gereklidir.".into());
+    }
+    let msg = tokio::task::spawn_blocking(move || system::reset_adapter_dns_dhcp(&adapter_name))
+        .await
+        .map_err(|e| format!("Görev hatası: {e}"))??;
+    state.push_log(&app, "info", "Adaptör DNS", &msg);
+    Ok(msg)
+}
+
+#[tauri::command]
+async fn flush_dns(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
+    let msg = tokio::task::spawn_blocking(system::flush_dns_cache)
+        .await
+        .map_err(|e| format!("Görev hatası: {e}"))??;
+    state.push_log(&app, "info", "DNS", &msg);
+    Ok(msg)
+}
+
+#[tauri::command]
+async fn get_doh_status() -> Result<DohStatus, String> {
+    tokio::task::spawn_blocking(system::get_doh_status)
+        .await
+        .map_err(|e| format!("DoH durumu okunamadı: {e}"))
+}
+
+#[tauri::command]
+async fn apply_adapter_dns_doh(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    adapter_name: String,
+    provider_id: String,
+    allow_fallback: Option<bool>,
+) -> Result<String, String> {
+    if !state.is_admin {
+        return Err("Şifreli DNS (DoH) etkinleştirmek için Yönetici yetkisi gereklidir.".into());
+    }
+    let fb = allow_fallback.unwrap_or(true);
+    let msg = tokio::task::spawn_blocking(move || {
+        system::apply_adapter_dns_doh(&adapter_name, &provider_id, fb)
+    })
+    .await
+    .map_err(|e| format!("Görev hatası: {e}"))??;
+    state.push_log(&app, "success", "Şifreli DNS (DoH)", &msg);
+    Ok(msg)
+}
+
+#[tauri::command]
+async fn disable_adapter_doh(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    provider_id: Option<String>,
+) -> Result<String, String> {
+    if !state.is_admin {
+        return Err("Şifreli DNS (DoH) kapatmak için Yönetici yetkisi gereklidir.".into());
+    }
+    let msg = tokio::task::spawn_blocking(move || {
+        system::disable_doh_servers(provider_id.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Görev hatası: {e}"))??;
+    state.push_log(&app, "info", "Şifreli DNS (DoH)", &msg);
+    Ok(msg)
+}
+
+#[tauri::command]
+async fn get_defender_exclusion_status(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DefenderExclusionStatus, String> {
+    let bin_dir = system::resolve_binary_dir(&app, state.arch);
+    let is_admin = state.is_admin;
+    tokio::task::spawn_blocking(move || {
+        system::get_defender_exclusion_status(bin_dir.as_deref(), is_admin)
+    })
+    .await
+    .map_err(|e| format!("Defender durumu okunamadı: {e}"))
+}
+
+#[tauri::command]
+async fn set_defender_exclusion(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    add: bool,
+) -> Result<DefenderExclusionStatus, String> {
+    if !state.is_admin {
+        return Err("Windows Defender dışlama ayarı için Yönetici yetkisi gereklidir.".into());
+    }
+    let bin_dir = system::resolve_binary_dir(&app, state.arch)
+        .ok_or_else(|| "peepDPI çekirdek klasörü (goodbyedpi.exe) bulunamadı.".to_string())?;
+    let bin_clone = bin_dir.clone();
+    let msg = tokio::task::spawn_blocking(move || system::set_defender_exclusion(&bin_clone, add))
+        .await
+        .map_err(|e| format!("Görev hatası: {e}"))??;
+    state.push_log(&app, "success", "Defender", &msg);
+
+    let bin_check = bin_dir;
+    let is_admin = state.is_admin;
+    tokio::task::spawn_blocking(move || {
+        system::get_defender_exclusion_status(Some(&bin_check), is_admin)
+    })
+    .await
+    .map_err(|e| format!("Defender durumu yeniden okunamadı: {e}"))
+}
+
+#[tauri::command]
+async fn emergency_network_recovery(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<EmergencyRecoveryReport, String> {
+    if !state.is_admin {
+        return Err("Acil Ağ Kurtarma için Yönetici yetkisi gereklidir.".into());
+    }
+
+    state.push_log(
+        &app,
+        "warn",
+        "Acil Kurtarma",
+        "Tek tıkla Acil Ağ Kurtarma başlatıldı...",
+    );
+    let mut steps: Vec<RecoveryStepResult> = Vec::new();
+
+    // 1. Stop Instant Mode
+    match stop_instant_internal(&app, &state, true).await {
+        Ok(was_running) => steps.push(RecoveryStepResult {
+            id: "instant".into(),
+            title: "Anlık DPI Süreci".into(),
+            ok: true,
+            detail: if was_running {
+                "Çalışan goodbyedpi.exe süreci durduruldu.".into()
+            } else {
+                "Çalışan anlık süreç yoktu.".into()
+            },
+        }),
+        Err(e) => steps.push(RecoveryStepResult {
+            id: "instant".into(),
+            title: "Anlık DPI Süreci".into(),
+            ok: false,
+            detail: e,
+        }),
+    }
+
+    // 2. Remove Services & WinDivert drivers
+    match tokio::task::spawn_blocking(system::remove_all_services).await {
+        Ok(Ok(notes)) => steps.push(RecoveryStepResult {
+            id: "services".into(),
+            title: "Servis & WinDivert Sürücüleri".into(),
+            ok: true,
+            detail: if notes.is_empty() {
+                "Servis ve WinDivert kayıtları temiz.".into()
+            } else {
+                notes.join(" ")
+            },
+        }),
+        Ok(Err(e)) => steps.push(RecoveryStepResult {
+            id: "services".into(),
+            title: "Servis & WinDivert Sürücüleri".into(),
+            ok: false,
+            detail: e,
+        }),
+        Err(e) => steps.push(RecoveryStepResult {
+            id: "services".into(),
+            title: "Servis & WinDivert Sürücüleri".into(),
+            ok: false,
+            detail: format!("Görev hatası: {e}"),
+        }),
+    }
+
+    // 3. Disable DoH auto-upgrade (Windows 11)
+    match tokio::task::spawn_blocking(|| system::disable_doh_servers(None)).await {
+        Ok(Ok(msg)) => steps.push(RecoveryStepResult {
+            id: "doh".into(),
+            title: "Şifreli DNS (DoH) Kayıtları".into(),
+            ok: true,
+            detail: msg,
+        }),
+        Ok(Err(e)) => steps.push(RecoveryStepResult {
+            id: "doh".into(),
+            title: "Şifreli DNS (DoH) Kayıtları".into(),
+            ok: false,
+            detail: e,
+        }),
+        Err(e) => steps.push(RecoveryStepResult {
+            id: "doh".into(),
+            title: "Şifreli DNS (DoH) Kayıtları".into(),
+            ok: false,
+            detail: format!("Görev hatası: {e}"),
+        }),
+    }
+
+    // 4. Reset all active network adapters to DHCP DNS
+    match tokio::task::spawn_blocking(system::reset_all_active_adapters_dhcp).await {
+        Ok(Ok(notes)) => steps.push(RecoveryStepResult {
+            id: "adapters".into(),
+            title: "Adaptör DNS Ayarları (DHCP)".into(),
+            ok: true,
+            detail: notes.join(" "),
+        }),
+        Ok(Err(e)) => steps.push(RecoveryStepResult {
+            id: "adapters".into(),
+            title: "Adaptör DNS Ayarları (DHCP)".into(),
+            ok: false,
+            detail: e,
+        }),
+        Err(e) => steps.push(RecoveryStepResult {
+            id: "adapters".into(),
+            title: "Adaptör DNS Ayarları (DHCP)".into(),
+            ok: false,
+            detail: format!("Görev hatası: {e}"),
+        }),
+    }
+
+    // 5. Flush Windows DNS Cache
+    match tokio::task::spawn_blocking(system::flush_dns_cache).await {
+        Ok(Ok(msg)) => steps.push(RecoveryStepResult {
+            id: "flush".into(),
+            title: "Windows DNS Önbelleği".into(),
+            ok: true,
+            detail: msg,
+        }),
+        Ok(Err(e)) => steps.push(RecoveryStepResult {
+            id: "flush".into(),
+            title: "Windows DNS Önbelleği".into(),
+            ok: false,
+            detail: e,
+        }),
+        Err(e) => steps.push(RecoveryStepResult {
+            id: "flush".into(),
+            title: "Windows DNS Önbelleği".into(),
+            ok: false,
+            detail: format!("Görev hatası: {e}"),
+        }),
+    }
+
+    let all_ok = steps.iter().all(|s| s.ok);
+    let status = build_status(&app, &state).await;
+    rebuild_tray_menu(&app, false, None);
+    let _ = app.emit("status-changed", &status);
+
+    state.push_log(
+        &app,
+        if all_ok { "success" } else { "warn" },
+        "Acil Kurtarma",
+        if all_ok {
+            "Acil Ağ Kurtarma tamamlandı: tüm servisler, WinDivert, adaptör DNS ve önbellek sıfırlandı."
+        } else {
+            "Acil Ağ Kurtarma kısmen tamamlandı; ayrıntılar için kurtarma adımlarını inceleyin."
+        },
+    );
+
+    Ok(EmergencyRecoveryReport { all_ok, steps })
+}
+
+#[tauri::command]
+async fn get_diagnostics(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DiagnosticsReport, String> {
+    let app_clone = app.clone();
+    let admin = state.is_admin;
+    let arch = state.arch;
+    tokio::task::spawn_blocking(move || system::run_diagnostics(&app_clone, admin, arch))
+        .await
+        .map_err(|e| format!("Tanı çalıştırılamadı: {e}"))
+}
+
+#[tauri::command]
+async fn run_dns_benchmark(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<DnsBenchmarkEntry>, String> {
+    state.push_log(
+        &app,
+        "info",
+        "DNS Testi",
+        "DNS sunucu gecikme kıyaslaması başlatıldı (Cloudflare, Yandex, Google, AdGuard, Quad9)...",
+    );
+    let results = system::run_dns_benchmark().await;
+    if let Some(best) = results.iter().find(|r| r.reachable) {
+        state.push_log(
+            &app,
+            "success",
+            "DNS Testi",
+            format!(
+                "En hızlı DNS: {} ({}:{}) — {} ms.",
+                best.name,
+                best.ip,
+                best.port,
+                best.latency_ms.unwrap_or(0)
+            ),
+        );
+    } else {
+        state.push_log(
+            &app,
+            "warn",
+            "DNS Testi",
+            "Hiçbir DNS sunucusu UDP üzerinden yanıt vermedi.",
+        );
+    }
+    Ok(results)
+}
+
+#[tauri::command]
+async fn detect_isp(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<IspDetectionResult, String> {
+    state.push_log(
+        &app,
+        "info",
+        "İSS Algılama",
+        "Kullanıcı isteğiyle İSS ve profil önerisi sorgulanıyor...",
+    );
+    let res = system::detect_isp_and_recommend().await?;
+    state.push_log(
+        &app,
+        "success",
+        "İSS Algılama",
+        format!(
+            "Algılanan İSS: {} ({}) → Önerilen profil: {}",
+            res.isp, res.asn, res.recommended_profile_name
+        ),
+    );
+    Ok(res)
+}
+
+#[tauri::command]
+async fn fetch_github_releases() -> Result<Vec<GithubRelease>, String> {
+    updater::fetch_releases().await
+}
+
+#[tauri::command]
+async fn check_for_updates(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<UpdateCheckResult, String> {
+    if cfg!(feature = "store") {
+        let current = format!("v{}", env!("CARGO_PKG_VERSION"));
+        return Ok(UpdateCheckResult {
+            current_version: current.clone(),
+            latest_version: current,
+            update_available: false,
+            release_name: "Microsoft Store Sürümü".into(),
+            release_notes: String::new(),
+            published_at: String::new(),
+            download_url: None,
+            asset_name: None,
+            asset_size: None,
+            checksum_url: None,
+            html_url: format!("{}/releases", updater::REPO_URL),
+        });
+    }
+
+    let result = updater::check_for_updates().await?;
+    if result.update_available {
+        state.push_log(
+            &app,
+            "success",
+            "Güncelleme",
+            format!(
+                "Yeni sürüm bulundu: {} (mevcut: {})",
+                result.latest_version, result.current_version
+            ),
+        );
+        let lock = LAST_NOTIFIED_UPDATE.get_or_init(|| std::sync::Mutex::new(None));
+        let mut last = lock.lock().unwrap();
+        if last.as_deref() != Some(result.latest_version.as_str()) {
+            *last = Some(result.latest_version.clone());
+            drop(last);
+            notify_if_allowed(
+                &state,
+                "update",
+                format!("peepDPI {} Yayınlandı", result.latest_version),
+                "Uygulama içindeki Güncelleme Notları sekmesinden tek tıkla otomatik güncelleyebilirsiniz.",
+            );
+        }
+    } else {
+        state.push_log(
+            &app,
+            "info",
+            "Güncelleme",
+            format!("peepDPI güncel ({}).", result.current_version),
+        );
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+async fn download_and_install_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    download_url: String,
+    asset_name: String,
+    checksum_url: Option<String>,
+) -> Result<(), String> {
+    if cfg!(feature = "store") {
+        return Err(
+            "Microsoft Store sürümünde güncellemeler doğrudan Microsoft Store üzerinden yönetilir."
+                .into(),
+        );
+    }
+
+    state.push_log(
+        &app,
+        "info",
+        "Güncelleme",
+        format!("Güncelleme indiriliyor: {asset_name}"),
+    );
+
+    let (installer_path, hash_opt, verified) =
+        updater::download_installer(&app, &download_url, &asset_name, checksum_url.as_deref())
+            .await?;
+
+    if verified {
+        state.push_log(
+            &app,
+            "success",
+            "Güncelleme",
+            format!(
+                "SHA-256 doğrulaması başarılı ({}...). Otomatik güncelleme başlatılıyor ve uygulama yeniden başlatılacak.",
+                hash_opt
+                    .as_deref()
+                    .map(|h| &h[..12])
+                    .unwrap_or("ok")
+            ),
+        );
+    } else {
+        state.push_log(
+            &app,
+            "info",
+            "Güncelleme",
+            format!(
+                "İndirme tamamlandı, otomatik güncelleme başlatılıyor: {}",
+                installer_path.display()
+            ),
+        );
+    }
+
+    let was_instant_running = {
+        let guard = state.process.lock().await;
+        guard.child.is_some() || guard.desired_running
+    };
+    let _ = stop_instant_internal(&app, &state, true).await;
+
+    updater::launch_inplace_update(&installer_path, was_instant_running, state.is_admin)?;
+
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    updater::open_repo_url(&url)
+}
+
+#[tauri::command]
+async fn get_bug_report_suggestion(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    category: Option<String>,
+) -> Result<BugReportSuggestion, String> {
+    let status = build_status(&app, &state).await;
+    let settings = state.settings.lock().unwrap().clone();
+    let logs = state.snapshot_logs();
+    let all_profiles = get_all_profiles(&settings.custom_profiles);
+
+    let app_clone = app.clone();
+    let admin = state.is_admin;
+    let arch = state.arch;
+    let diagnostics =
+        tokio::task::spawn_blocking(move || system::run_diagnostics(&app_clone, admin, arch))
+            .await
+            .map_err(|e| format!("Sistem tanısı okunamadı: {e}"))?;
+
+    Ok(bug_report::generate_suggestion(
+        &status,
+        &settings,
+        &diagnostics,
+        &logs,
+        &all_profiles,
+        category.as_deref(),
+    ))
+}
+
+#[tauri::command]
+async fn prepare_bug_report(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    submission: BugReportSubmission,
+) -> Result<BugReportBuildResult, String> {
+    let status = build_status(&app, &state).await;
+    let settings = state.settings.lock().unwrap().clone();
+    let logs = state.snapshot_logs();
+    let all_profiles = get_all_profiles(&settings.custom_profiles);
+
+    let app_clone = app.clone();
+    let admin = state.is_admin;
+    let arch = state.arch;
+    let diagnostics =
+        tokio::task::spawn_blocking(move || system::run_diagnostics(&app_clone, admin, arch))
+            .await
+            .map_err(|e| format!("Sistem tanısı okunamadı: {e}"))?;
+
+    bug_report::build_bug_report(
+        &submission,
+        &status,
+        &settings,
+        &diagnostics,
+        &logs,
+        &all_profiles,
+    )
+}
+
+#[tauri::command]
+async fn open_bug_report_issue(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    submission: BugReportSubmission,
+) -> Result<BugReportBuildResult, String> {
+    let built = prepare_bug_report(app.clone(), state.clone(), submission).await?;
+    updater::open_repo_url(&built.issue_url)?;
+    state.push_log(
+        &app,
+        "info",
+        "Hata Bildir",
+        "Hata raporu ön izleme için GitHub üzerinde açıldı (arka planda telemetri gönderilmedi).",
+    );
+    Ok(built)
+}
+
+fn spawn_watchdog(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let Some(st) = app.try_state::<AppState>() else {
+                break;
+            };
+            if st.testing.load(Ordering::SeqCst) {
+                continue;
+            }
+            let watchdog_on = st.settings.lock().unwrap().watchdog_enabled;
+            if !watchdog_on {
+                continue;
+            }
+
+            let maybe_restart = {
+                let mut guard = st.process.lock().await;
+                if !guard.desired_running {
+                    None
+                } else {
+                    let exited = match guard.child.as_mut() {
+                        Some(child) => matches!(child.try_wait(), Ok(Some(_))),
+                        None => true,
+                    };
+                    if exited {
+                        guard.child = None;
+                        guard.pid = None;
+                        guard.active_profile_id = None;
+                        guard.active_command = None;
+                        guard.started_at = None;
+                        if guard.watchdog_restarts < MAX_WATCHDOG_RETRIES {
+                            guard.watchdog_restarts += 1;
+                            Some((
+                                guard.desired_profile_id.clone(),
+                                guard.watchdog_restarts,
+                                false,
+                            ))
+                        } else {
+                            guard.desired_running = false;
+                            Some((None, guard.watchdog_restarts, true))
+                        }
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            if let Some((profile_opt, attempt, exhausted)) = maybe_restart {
+                if exhausted {
+                    st.push_log(
+                        &app,
+                        "error",
+                        "Watchdog",
+                        format!(
+                            "Motor {MAX_WATCHDOG_RETRIES} deneme sonunda kararlı kalamadı; otomatik yeniden başlatma durduruldu."
+                        ),
+                    );
+                    notify_if_allowed(
+                        &st,
+                        "watchdog",
+                        "peepDPI Watchdog Durdu",
+                        format!("Motor {MAX_WATCHDOG_RETRIES} deneme sonunda kararlı kalamadı. Tanı & Loglar ekranını kontrol edin."),
+                    );
+                    rebuild_tray_menu(&app, false, None);
+                    let status = build_status(&app, &st).await;
+                    let _ = app.emit("status-changed", &status);
+                } else if let Some(pid) = profile_opt {
+                    st.push_log(
+                        &app,
+                        "warn",
+                        "Watchdog",
+                        format!(
+                            "Motor beklenmedik şekilde kapandı — yeniden başlatılıyor ({attempt}/{MAX_WATCHDOG_RETRIES})..."
+                        ),
+                    );
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    if start_instant_internal(&app, &st, &pid, true).await.is_ok() {
+                        notify_if_allowed(
+                            &st,
+                            "watchdog",
+                            "peepDPI Watchdog Toparladı",
+                            format!("Bağlantı otomatik olarak yeniden kuruldu (deneme {attempt}/{MAX_WATCHDOG_RETRIES})."),
+                        );
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn capture_window_bounds(win: &WebviewWindow) -> Option<WindowBounds> {
+    if win.is_minimized().unwrap_or(false) {
+        return None;
+    }
+    let pos = win.outer_position().ok()?;
+    let size = win.inner_size().ok()?;
+    if pos.x <= -10000 || pos.y <= -10000 || size.width < 500 || size.height < 400 {
+        return None;
+    }
+    Some(WindowBounds {
+        x: pos.x,
+        y: pos.y,
+        width: size.width,
+        height: size.height,
+        maximized: win.is_maximized().unwrap_or(false),
+    })
+}
+
+fn persist_window_bounds_now(app: &AppHandle, bounds: WindowBounds) {
+    if let Some(st) = app.try_state::<AppState>() {
+        let mut s = st.settings.lock().unwrap();
+        if s.window_bounds.as_ref() != Some(&bounds) {
+            s.window_bounds = Some(bounds);
+            let _ = save_settings(&s);
+        }
+    }
+}
+
+fn schedule_window_bounds_save(app: AppHandle) {
+    let gen = WINDOW_BOUNDS_SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        if WINDOW_BOUNDS_SAVE_GEN.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        if let Some(win) = app.get_webview_window("main") {
+            if let Some(bounds) = capture_window_bounds(&win) {
+                persist_window_bounds_now(&app, bounds);
+            }
+        }
+    });
+}
+
+fn restore_window_bounds(win: &WebviewWindow, bounds: &WindowBounds) {
+    if bounds.width < 900 || bounds.height < 620 || bounds.width > 4096 || bounds.height > 2560 {
+        return;
+    }
+
+    let mut visible_on_any_monitor = false;
+    if let Ok(monitors) = win.available_monitors() {
+        for m in monitors {
+            let mpos = m.position();
+            let msize = m.size();
+            let right = mpos.x + msize.width as i32;
+            let bottom = mpos.y + msize.height as i32;
+            let cx = bounds.x + (bounds.width as i32 / 2);
+            let cy = bounds.y + 40;
+            if cx >= mpos.x && cx <= right && cy >= mpos.y && cy <= bottom {
+                visible_on_any_monitor = true;
+                break;
+            }
+        }
+    }
+
+    let _ = win.set_size(PhysicalSize::new(bounds.width, bounds.height));
+    if visible_on_any_monitor {
+        let _ = win.set_position(PhysicalPosition::new(bounds.x, bounds.y));
+    } else {
+        let _ = win.center();
+    }
+    if bounds.maximized {
+        let _ = win.maximize();
+    }
+}
+
+fn spawn_network_sleep_monitor(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut prev_wall = Utc::now();
+        let mut prev_ip = system::detect_primary_route_ipv4();
+        let mut was_offline_while_running = false;
+
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let now = Utc::now();
+            let wall_delta = (now - prev_wall).num_seconds();
+            prev_wall = now;
+
+            let Some(st) = app.try_state::<AppState>() else {
+                break;
+            };
+            if st.testing.load(Ordering::SeqCst) || !st.is_admin {
+                prev_ip = system::detect_primary_route_ipv4();
+                continue;
+            }
+
+            let auto_recover = st.settings.lock().unwrap().auto_recover_network;
+            if !auto_recover {
+                prev_ip = system::detect_primary_route_ipv4();
+                was_offline_while_running = false;
+                continue;
+            }
+
+            let (desired_running, desired_profile) = {
+                let guard = st.process.lock().await;
+                (guard.desired_running, guard.desired_profile_id.clone())
+            };
+
+            let curr_ip = system::detect_primary_route_ipv4();
+
+            if !desired_running {
+                prev_ip = curr_ip;
+                was_offline_while_running = false;
+                continue;
+            }
+
+            let Some(pid) = desired_profile else {
+                prev_ip = curr_ip;
+                continue;
+            };
+
+            // 1. Sleep / Hibernate wake detection (wall clock jumped >= 25s across a 5s sleep)
+            if wall_delta >= 25 {
+                st.push_log(
+                    &app,
+                    "warn",
+                    "Ağ İzleyici",
+                    format!(
+                        "Sistem uykudan uyandı ({wall_delta}s) — WinDivert ve DPI motoru otomatik tazeleniyor..."
+                    ),
+                );
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                prev_ip = system::detect_primary_route_ipv4();
+                was_offline_while_running = prev_ip.is_none();
+                if start_instant_internal(&app, &st, &pid, true).await.is_ok() {
+                    notify_if_allowed(
+                        &st,
+                        "watchdog",
+                        "peepDPI — Uyku Sonrası Yenilendi",
+                        "Bilgisayar uykudan uyandıktan sonra DPI motoru otomatik tazelendi.",
+                    );
+                }
+                continue;
+            }
+
+            // 2. Network interface / route IP switch or reconnect detection
+            if curr_ip.is_none() {
+                was_offline_while_running = true;
+                continue;
+            }
+
+            let ip_changed = prev_ip.is_some() && prev_ip != curr_ip;
+            if ip_changed || was_offline_while_running {
+                let old_label = prev_ip.clone().unwrap_or_else(|| "çevrimdışı".into());
+                let new_label = curr_ip.clone().unwrap_or_default();
+                prev_ip = curr_ip;
+                was_offline_while_running = false;
+
+                st.push_log(
+                    &app,
+                    "warn",
+                    "Ağ İzleyici",
+                    format!(
+                        "Ağ değişikliği algılandı ({old_label} → {new_label}) — DPI motoru otomatik yenileniyor..."
+                    ),
+                );
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                if start_instant_internal(&app, &st, &pid, true).await.is_ok() {
+                    notify_if_allowed(
+                        &st,
+                        "watchdog",
+                        "peepDPI — Ağ Değişikliği Toparlandı",
+                        format!("Yeni ağ bağlantısına ({new_label}) geçildi ve motor yenilendi."),
+                    );
+                }
+            } else {
+                prev_ip = curr_ip;
+            }
+        }
+    });
+}
+
+fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
+        .tooltip("peepDPI — Durduruldu")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| {
+            let id = event.id.as_ref();
+            if let Some(profile_id) = id.strip_prefix("profile::") {
+                let target_id = profile_id.to_string();
+                let app_handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(st) = app_handle.try_state::<AppState>() {
+                        let updated_settings = {
+                            let mut s = st.settings.lock().unwrap();
+                            s.selected_profile_id = target_id.clone();
+                            let _ = save_settings(&s);
+                            s.clone()
+                        };
+                        let _ = app_handle.emit("settings-changed", &updated_settings);
+
+                        let running = st.process.lock().await.child.is_some();
+                        if running {
+                            let _ = start_instant_internal(&app_handle, &st, &target_id, false).await;
+                        } else {
+                            st.push_log(
+                                &app_handle,
+                                "info",
+                                "Tepsi",
+                                format!("Aktif profil değiştirildi: {target_id}"),
+                            );
+                            rebuild_tray_menu(&app_handle, false, None);
+                        }
+                    }
+                });
+                return;
+            }
+
+            match id {
+                "show" => {
+                    if let Some(win) = app.get_webview_window("main") {
+                        let _ = win.show();
+                        let _ = win.unminimize();
+                        let _ = win.set_focus();
+                    }
+                }
+                "toggle" => {
+                    let app_handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Some(st) = app_handle.try_state::<AppState>() {
+                            let running = st.process.lock().await.child.is_some();
+                            if running {
+                                let _ = stop_instant_internal(&app_handle, &st, true).await;
+                                let status = build_status(&app_handle, &st).await;
+                                let _ = app_handle.emit("status-changed", &status);
+                            } else {
+                                let profile_id =
+                                    st.settings.lock().unwrap().selected_profile_id.clone();
+                                let _ =
+                                    start_instant_internal(&app_handle, &st, &profile_id, false)
+                                        .await;
+                            }
+                        }
+                    });
+                }
+                "quit" => {
+                    let app_handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Some(st) = app_handle.try_state::<AppState>() {
+                            let _ = stop_instant_internal(&app_handle, &st, true).await;
+                        }
+                        app_handle.exit(0);
+                    });
+                }
+                _ => {}
+            }
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let app = tray.app_handle();
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.show();
+                    let _ = win.unminimize();
+                    let _ = win.set_focus();
+                }
+            }
+        });
+
+    if let Some(icon) = tray_icons::icon_for_state(TrayVisualState::Inactive) {
+        builder = builder.icon(icon);
+    } else if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+
+    builder.build(app)?;
+    LAST_TRAY_VISUAL.store(0, Ordering::SeqCst);
+    rebuild_tray_menu(app, false, None);
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let admin = system::is_admin();
+    let arch = system::detect_arch();
+    let app_state = AppState::new(admin, arch);
+
+    let app = tauri::Builder::default()
+        .manage(app_state)
+        .setup(move |app| {
+            setup_tray(app.handle())?;
+            spawn_watchdog(app.handle().clone());
+            spawn_network_sleep_monitor(app.handle().clone());
+
+            let cli_args: Vec<String> = std::env::args().collect();
+            let cli_minimized = cli_args.iter().any(|a| a == "--minimized");
+            let cli_autoconnect = cli_args.iter().any(|a| a == "--autoconnect");
+            let cli_updated = cli_args.iter().any(|a| a == "--updated");
+
+            let saved = app
+                .try_state::<AppState>()
+                .map(|st| {
+                    st.push_log(
+                        app.handle(),
+                        if cli_updated { "success" } else { "info" },
+                        if cli_updated { "Güncelleme" } else { "Sistem" },
+                        if cli_updated {
+                            format!(
+                                "peepDPI v{} güncellemesi tamamlandı ve uygulama otomatik olarak yeniden başlatıldı.",
+                                updater::CURRENT_VERSION
+                            )
+                        } else {
+                            format!(
+                                "peepDPI v{} başlatıldı (Mimari: {}, Yetki: {}).",
+                                updater::CURRENT_VERSION,
+                                st.arch,
+                                if st.is_admin {
+                                    "Yönetici"
+                                } else {
+                                    "Standart Kullanıcı"
+                                }
+                            )
+                        },
+                    );
+                    st.settings.lock().unwrap().clone()
+                })
+                .unwrap_or_default();
+
+            let hk_app = app.handle().clone();
+            let hk_status = hotkey::init_hotkey_listener(
+                saved.hotkey_enabled,
+                saved.hotkey_shortcut.clone(),
+                move || {
+                    let app_handle = hk_app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let Some(st) = app_handle.try_state::<AppState>() else {
+                            return;
+                        };
+                        if st.testing.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let cur_settings = st.settings.lock().unwrap().clone();
+                        let instant_running = st.process.lock().await.child.is_some();
+
+                        if cur_settings.run_mode == "service" {
+                            if !st.is_admin {
+                                return;
+                            }
+                            let svc = tokio::task::spawn_blocking(system::query_service_status)
+                                .await
+                                .unwrap_or_default();
+                            if svc.running {
+                                if tokio::task::spawn_blocking(system::stop_existing_service)
+                                    .await
+                                    .is_ok()
+                                {
+                                    st.push_log(
+                                        &app_handle,
+                                        "info",
+                                        "Kısayol",
+                                        "Global kısayol ile Windows servisi durduruldu.",
+                                    );
+                                    let status = build_status(&app_handle, &st).await;
+                                    rebuild_tray_menu(&app_handle, false, None);
+                                    let _ = app_handle.emit("status-changed", &status);
+                                    notify_if_allowed(
+                                        &st,
+                                        "disconnect",
+                                        "peepDPI Durduruldu",
+                                        "Global kısayol ile Windows servisi kapatıldı.",
+                                    );
+                                }
+                            } else if svc.installed {
+                                if tokio::task::spawn_blocking(system::start_existing_service)
+                                    .await
+                                    .is_ok()
+                                {
+                                    st.push_log(
+                                        &app_handle,
+                                        "success",
+                                        "Kısayol",
+                                        "Global kısayol ile Windows servisi başlatıldı.",
+                                    );
+                                    let status = build_status(&app_handle, &st).await;
+                                    rebuild_tray_menu(&app_handle, status.service.running, Some("Windows Servisi"));
+                                    let _ = app_handle.emit("status-changed", &status);
+                                    notify_if_allowed(
+                                        &st,
+                                        "disconnect",
+                                        "peepDPI Bağlandı",
+                                        "Global kısayol ile Windows servisi başlatıldı.",
+                                    );
+                                }
+                            }
+                            return;
+                        }
+
+                        if instant_running {
+                            let _ = stop_instant_internal(&app_handle, &st, true).await;
+                            let status = build_status(&app_handle, &st).await;
+                            let _ = app_handle.emit("status-changed", &status);
+                            st.push_log(
+                                &app_handle,
+                                "info",
+                                "Kısayol",
+                                "Global kısayol ile Anlık Mod durduruldu.",
+                            );
+                            notify_if_allowed(
+                                &st,
+                                "disconnect",
+                                "peepDPI Durduruldu",
+                                "Global kısayol ile bağlantı kesildi.",
+                            );
+                        } else {
+                            let profile_id = cur_settings.selected_profile_id.clone();
+                            let label = find_profile_in(&profile_id, &cur_settings.custom_profiles)
+                                .map(|p| p.short_label)
+                                .unwrap_or_else(|| "Standart TR".into());
+                            match start_instant_internal(&app_handle, &st, &profile_id, false).await
+                            {
+                                Ok(_) => {
+                                    notify_if_allowed(
+                                        &st,
+                                        "disconnect",
+                                        "peepDPI Bağlandı",
+                                        format!("Global kısayol ile aktif edildi ({label})."),
+                                    );
+                                }
+                                Err(e) => {
+                                    notify_if_allowed(
+                                        &st,
+                                        "disconnect",
+                                        "peepDPI Başlatılamadı",
+                                        e,
+                                    );
+                                }
+                            }
+                        }
+                    });
+                },
+            );
+            if let Some(st) = app.try_state::<AppState>() {
+                if let Some(err) = hk_status.error {
+                    st.push_log(app.handle(), "warn", "Kısayol", err);
+                } else if hk_status.registered {
+                    st.push_log(
+                        app.handle(),
+                        "info",
+                        "Kısayol",
+                        format!("Global kısayol aktif: {}", hk_status.shortcut),
+                    );
+                }
+            }
+
+            if let Some(ref bounds) = saved.window_bounds {
+                if let Some(win) = app.get_webview_window("main") {
+                    restore_window_bounds(&win, bounds);
+                }
+            }
+
+            if cli_updated {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.show();
+                    let _ = win.unminimize();
+                    let _ = win.set_focus();
+                }
+            } else if cli_minimized || saved.start_minimized_to_tray {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
+
+            if (cli_autoconnect || saved.auto_connect_on_launch) && admin {
+                let app_handle = app.handle().clone();
+                let profile_id = saved.selected_profile_id.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                    if let Some(st) = app_handle.try_state::<AppState>() {
+                        let _ = start_instant_internal(&app_handle, &st, &profile_id, false).await;
+                    }
+                });
+            } else {
+                // Sync dynamic tray icon immediately if Windows Service is already running
+                let app_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let svc = tokio::task::spawn_blocking(system::query_service_status)
+                        .await
+                        .unwrap_or_default();
+                    if svc.running {
+                        rebuild_tray_menu(&app_handle, true, Some("Windows Servisi"));
+                    }
+                });
+            }
+
+            Ok(())
+        })
+        .on_window_event(|window, event| match event {
+            WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
+                schedule_window_bounds_save(window.app_handle().clone());
+            }
+            WindowEvent::CloseRequested { api, .. } => {
+                if let Some(win) = window.app_handle().get_webview_window("main") {
+                    if let Some(bounds) = capture_window_bounds(&win) {
+                        persist_window_bounds_now(window.app_handle(), bounds);
+                    }
+                }
+                let minimize_to_tray = window
+                    .app_handle()
+                    .try_state::<AppState>()
+                    .map(|s| s.settings.lock().unwrap().minimize_to_tray)
+                    .unwrap_or(true);
+
+                if minimize_to_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    if let Some(st) = window.app_handle().try_state::<AppState>() {
+                        st.push_log(
+                            window.app_handle(),
+                            "info",
+                            "Tepsi",
+                            "Uygulama sistem tepsisine küçültüldü. Tamamen kapatmak için sağ tık > Durdur ve Çıkış.",
+                        );
+                    }
+                }
+            }
+            _ => {}
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_profiles,
+            get_dns_presets_cmd,
+            get_settings,
+            update_settings,
+            export_settings_json,
+            import_settings_json,
+            reset_settings_to_default,
+            send_test_notification,
+            save_custom_profile,
+            delete_custom_profile,
+            preview_command,
+            get_status,
+            start_instant,
+            stop_instant,
+            install_service,
+            start_service,
+            stop_service,
+            remove_service,
+            set_autostart_enabled,
+            get_logs,
+            clear_logs,
+            relaunch_as_admin,
+            test_connection,
+            run_auto_profile_test,
+            cancel_auto_profile_test,
+            get_network_adapters,
+            apply_adapter_dns,
+            reset_adapter_dns,
+            flush_dns,
+            get_doh_status,
+            apply_adapter_dns_doh,
+            disable_adapter_doh,
+            run_dns_benchmark,
+            detect_isp,
+            get_diagnostics,
+            get_defender_exclusion_status,
+            set_defender_exclusion,
+            emergency_network_recovery,
+            fetch_github_releases,
+            check_for_updates,
+            download_and_install_update,
+            open_external_url,
+            get_bug_report_suggestion,
+            prepare_bug_report,
+            open_bug_report_issue,
+        ])
+        .build(tauri::generate_context!())
+        .expect("Tauri uygulaması başlatılamadı");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            hotkey::shutdown_hotkey_listener();
+            if let Some(st) = app_handle.try_state::<AppState>() {
+                tauri::async_runtime::block_on(async {
+                    let _ = stop_instant_internal(app_handle, &st, true).await;
+                });
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_backup_import_sanitizes_and_validates() {
+        let mut s = AppSettings::default();
+        s.theme = "light".into();
+        s.blacklist_domains = vec![
+            "https://Discord.com/channels".into(),
+            "discord.com".into(),
+            "not a valid domain!!".into(),
+        ];
+        s.hotkey_shortcut = "invalid".into();
+        let envelope = SettingsBackupEnvelope {
+            format: "peepdpi-backup-v1".into(),
+            app_version: "1.0.6".into(),
+            exported_at: "2026-12-02T19:00:00Z".into(),
+            settings: s,
+        };
+        let raw = serde_json::to_string(&envelope).unwrap();
+        let parsed = parse_and_sanitize_settings_backup(&raw, None).unwrap();
+        assert_eq!(parsed.theme, "light");
+        assert_eq!(parsed.blacklist_domains, vec!["discord.com".to_string()]);
+        assert_eq!(parsed.hotkey_shortcut, "Ctrl+Alt+P");
+        assert!(parsed.onboarding_completed);
+    }
+
+    #[test]
+    fn test_backup_import_rejects_shell_injection_in_custom_profile() {
+        let mut s = AppSettings::default();
+        s.custom_profiles.push(CustomProfile {
+            id: "bad".into(),
+            name: "Bad".into(),
+            short_label: "Bad".into(),
+            description: "".into(),
+            args: "-5 && calc.exe".into(),
+            uses_dns_redir: true,
+        });
+        let raw = serde_json::to_string(&s).unwrap();
+        assert!(parse_and_sanitize_settings_backup(&raw, None).is_err());
+    }
+}

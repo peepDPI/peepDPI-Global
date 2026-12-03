@@ -1,0 +1,38 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
+PackageIdentifier: peepDPI.peepDPI-Global
+PackageVersion: 1.0.7
+PackageLocale: en-US
+Publisher: Emir Can (peepDPI)
+PublisherUrl: https://peepdpi.com
+PublisherSupportUrl: https://peepdpi.com/iletisim
+PrivacyUrl: https://peepdpi.com/gizlilik-politikasi
+Author: Emir Can
+PackageName: peepDPI Global
+PackageUrl: https://github.com/peepDPI/peepDPI-Global
+License: Proprietary (Free for personal non-commercial use)
+LicenseUrl: https://github.com/peepDPI/peepDPI-Global/blob/main/LICENSE
+Copyright: Copyright (c) 2026 Emir Can (peepDPI). All Rights Reserved.
+ShortDescription: Minimalist monochrome Windows desktop utility for universal DPI bypass, DNS speed benchmarking, and Windows 11 encrypted DNS (DoH) — Global Edition.
+Description: >-
+  peepDPI Global is a lightweight, minimalist monochrome desktop utility for Windows 10 and Windows 11 (x64) built with Rust and Tauri v2.
+  It ships with 7 universal GoodbyeDPI profiles, concurrent DNS speed benchmarking, on-demand ISP detection, native Windows 11 DNS-over-HTTPS (DoH), domain blacklist filtering, multi-target profile benchmarking, customizable global hotkey, and 5-step Emergency Network Recovery.
+  Not a VPN; zero telemetry.
+Moniker: peepdpi-global
+Tags:
+  - dpi
+  - dns
+  - doh
+  - dns-over-https
+  - goodbyedpi
+  - windivert
+  - network
+  - global
+ReleaseNotes: >-
+  - 7 Universal Global DPI Profiles + Custom Profile Builder (-9, -9 DoH-friendly, -5 Balanced, SNI Fragmentation, Wrong Checksum, TTL 5, Safe Minimal).
+  - DNS Speed Benchmark: Concurrently benchmark Cloudflare, Google, AdGuard, Quad9, and Yandex resolvers with 1-click apply to Windows 11 DoH, Adapter DNS, or Built-in DNS.
+  - On-Demand ISP Detection & Smart Profile Advisor (zero telemetry).
+  - Full English & Turkish localization (EN / TR / System).
+ReleaseNotesUrl: https://github.com/peepDPI/peepDPI-Global/releases/tag/v1.0.7
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

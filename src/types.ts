@@ -1,0 +1,311 @@
+export type TabId =
+  | "dashboard"
+  | "profiles"
+  | "autotest"
+  | "adapter-dns"
+  | "diagnostics"
+  | "changelog"
+  | "bug-report"
+  | "settings";
+
+export type ThemeMode = "dark" | "light" | "system";
+export type LanguageMode = "system" | "tr" | "en";
+
+export interface Profile {
+  id: string;
+  name: string;
+  shortLabel: string;
+  description: string;
+  baseArgs: string[];
+  usesDnsRedir: boolean;
+  hasTtl: boolean;
+  isAggressive: boolean;
+  recommended: boolean;
+  isCustom: boolean;
+  tags: string[];
+  note: string;
+}
+
+export interface CustomProfile {
+  id: string;
+  name: string;
+  shortLabel: string;
+  description: string;
+  args: string;
+  usesDnsRedir: boolean;
+}
+
+export interface DnsPreset {
+  id: string;
+  name: string;
+  ipv4: string;
+  ipv4Port: number;
+  ipv6: string;
+  ipv6Port: number;
+  note: string;
+}
+
+export interface CustomDnsConfig {
+  ipv4: string;
+  ipv4Port: number;
+  ipv6: string;
+  ipv6Port: number;
+}
+
+export interface AppSettings {
+  selectedProfileId: string;
+  dnsPresetId: string;
+  customDns: CustomDnsConfig;
+  forceDnsRedir: boolean | null;
+  runMode: "instant" | "service";
+  minimizeToTray: boolean;
+  testUrl: string;
+  theme: ThemeMode;
+  language?: LanguageMode;
+  autoCheckUpdates: boolean;
+  blacklistEnabled: boolean;
+  blacklistDomains: string[];
+  customProfiles: CustomProfile[];
+  autoConnectOnLaunch: boolean;
+  startMinimizedToTray: boolean;
+  watchdogEnabled: boolean;
+  autoRecoverNetwork: boolean;
+  onboardingCompleted: boolean;
+  hotkeyEnabled: boolean;
+  hotkeyShortcut: string;
+  notificationsEnabled: boolean;
+  notifyOnWatchdog: boolean;
+  notifyOnDisconnect: boolean;
+  notifyOnUpdate: boolean;
+}
+
+export interface LogEntry {
+  id: number;
+  timestamp: string;
+  level: "info" | "success" | "warn" | "error" | "proc";
+  source: string;
+  message: string;
+}
+
+export interface ServiceStatus {
+  installed: boolean;
+  running: boolean;
+  stateText: string;
+  binaryPath: string | null;
+  windivertRunning: boolean;
+  windivert14Running: boolean;
+}
+
+export interface AppStatus {
+  isAdmin: boolean;
+  arch: string;
+  instantRunning: boolean;
+  instantPid: number | null;
+  activeProfileId: string | null;
+  activeCommand: string | null;
+  startedAt: number | null;
+  service: ServiceStatus;
+  binaryDir: string | null;
+  binariesOk: boolean;
+  testing: boolean;
+  autostartEnabled: boolean;
+  watchdogRestarts: number;
+  hotkeyRegistered: boolean;
+  hotkeyShortcut: string;
+  hotkeyError: string | null;
+  isStoreBuild?: boolean;
+  edition?: "turkey" | "global";
+}
+
+export interface ProfileTestResult {
+  profileId: string;
+  profileName: string;
+  isCustom: boolean;
+  status: "pending" | "testing" | "success" | "failed" | "cancelled";
+  latencyMs: number | null;
+  httpStatus: number | null;
+  passedTargets: number;
+  totalTargets: number;
+  targetResults: ConnectionProbeResult[];
+  detail: string;
+}
+
+export interface ConnectionProbeResult {
+  url: string;
+  ok: boolean;
+  latencyMs: number | null;
+  httpStatus: number | null;
+  detail: string;
+}
+
+export interface NetworkAdapterInfo {
+  name: string;
+  interfaceDescription: string;
+  status: string;
+  dnsServers: string[];
+  isDhcpDns: boolean;
+}
+
+export interface DiagnosticCheck {
+  id: string;
+  title: string;
+  status: "ok" | "warn" | "error";
+  summary: string;
+  detail: string;
+  actionHint: string | null;
+}
+
+export interface DiagnosticsReport {
+  checkedAt: string;
+  checks: DiagnosticCheck[];
+  detectedAntivirus: string[];
+  kasperskyDetected: boolean;
+  windivertProcesses: string[];
+  binaryDir: string | null;
+}
+
+export interface ReleaseAsset {
+  name: string;
+  downloadUrl: string;
+  size: number;
+  downloadCount: number;
+}
+
+export interface GithubRelease {
+  tagName: string;
+  name: string;
+  body: string;
+  publishedAt: string;
+  htmlUrl: string;
+  prerelease: boolean;
+  assets: ReleaseAsset[];
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseName: string;
+  releaseNotes: string;
+  publishedAt: string;
+  downloadUrl: string | null;
+  assetName: string | null;
+  assetSize: number | null;
+  checksumUrl: string | null;
+  htmlUrl: string;
+}
+
+export interface UpdateDownloadProgress {
+  downloaded: number;
+  total: number | null;
+  percent: number;
+  status: string;
+}
+
+export type BugReportCategory =
+  | "connection"
+  | "service"
+  | "dns"
+  | "driver"
+  | "updater"
+  | "permission"
+  | "ui"
+  | "other";
+
+export interface BugReportSuggestion {
+  category: BugReportCategory;
+  autoDetected: boolean;
+  detectedIssueSummary: string;
+  suggestedTitle: string;
+  suggestedDescription: string;
+  errorLogCount: number;
+  totalLogCount: number;
+  diagnosticsSummaryLines: string[];
+  errorLogPreview: string[];
+  recentLogPreview: string[];
+}
+
+export interface BugReportSubmission {
+  category: BugReportCategory;
+  title: string;
+  description: string;
+  includeDiagnostics: boolean;
+  includeLogs: boolean;
+  logsScope: "errors" | "all";
+}
+
+export interface BugReportBuildResult {
+  issueUrl: string;
+  markdownBody: string;
+  truncatedForUrl: boolean;
+}
+
+export interface DohProviderInfo {
+  id: string;
+  name: string;
+  primary: string;
+  secondary: string;
+  dohTemplate: string;
+  tag: string;
+}
+
+export interface DohServerEntry {
+  serverAddress: string;
+  dohTemplate: string;
+  autoUpgrade: boolean;
+  allowFallbackToUdp: boolean;
+}
+
+export interface DohStatus {
+  supported: boolean;
+  osBuild: number;
+  configuredServers: DohServerEntry[];
+  providers: DohProviderInfo[];
+  note: string;
+}
+
+export interface DefenderExclusionStatus {
+  available: boolean;
+  binaryDir: string | null;
+  isExcluded: boolean;
+  detail: string;
+}
+
+export interface RecoveryStepResult {
+  id: string;
+  title: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface EmergencyRecoveryReport {
+  allOk: boolean;
+  steps: RecoveryStepResult[];
+}
+
+export interface DnsBenchmarkEntry {
+  id: string;
+  name: string;
+  ip: string;
+  port: number;
+  secondaryIp: string;
+  latencyMs: number | null;
+  reachable: boolean;
+  builtinPresetId: string | null;
+  dohProviderId: string | null;
+  note: string;
+}
+
+export interface IspDetectionResult {
+  isp: string;
+  org: string;
+  asn: string;
+  countryCode: string;
+  country: string;
+  matchedKey: string;
+  recommendedProfileId: string;
+  recommendedProfileName: string;
+  backupProfileId: string | null;
+  reasonTr: string;
+  reasonEn: string;
+}

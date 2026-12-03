@@ -1,0 +1,758 @@
+use crate::models::{
+    GithubRelease, ReleaseAsset, UpdateCheckResult, UpdateDownloadProgress,
+};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter};
+use tokio::io::AsyncWriteExt;
+
+#[cfg(not(feature = "global"))]
+pub const GITHUB_OWNER: &str = "peepDPI";
+#[cfg(not(feature = "global"))]
+pub const GITHUB_REPO: &str = "peepDPI-Turkey";
+#[cfg(not(feature = "global"))]
+pub const REPO_URL: &str = "https://github.com/peepDPI/peepDPI-Turkey";
+
+#[cfg(feature = "global")]
+pub const GITHUB_OWNER: &str = "peepDPI";
+#[cfg(feature = "global")]
+pub const GITHUB_REPO: &str = "peepDPI-Global";
+#[cfg(feature = "global")]
+pub const REPO_URL: &str = "https://github.com/peepDPI/peepDPI-Global";
+
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, Deserialize)]
+struct RawGhAsset {
+    name: String,
+    browser_download_url: String,
+    size: u64,
+    #[serde(default)]
+    download_count: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawGhRelease {
+    tag_name: String,
+    name: Option<String>,
+    body: Option<String>,
+    published_at: Option<String>,
+    html_url: String,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    assets: Vec<RawGhAsset>,
+}
+
+fn build_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .connect_timeout(Duration::from_secs(12))
+        .user_agent(format!("peepDPI/{CURRENT_VERSION} (+{REPO_URL})"))
+        .build()
+        .map_err(|e| format!("HTTP istemcisi başlatılamadı: {e}"))
+}
+
+fn parse_semver(ver: &str) -> (u64, u64, u64) {
+    let cleaned = ver
+        .trim()
+        .trim_start_matches('v')
+        .trim_start_matches('V');
+    let base = cleaned.split('-').next().unwrap_or(cleaned);
+    let mut parts = base.split('.').map(|s| s.parse::<u64>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+pub fn is_newer_version(latest: &str, current: &str) -> bool {
+    parse_semver(latest) > parse_semver(current)
+}
+
+fn map_raw_release(r: RawGhRelease) -> GithubRelease {
+    let title = r
+        .name
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| r.tag_name.clone());
+    GithubRelease {
+        tag_name: r.tag_name,
+        name: title,
+        body: r.body.unwrap_or_default(),
+        published_at: r.published_at.unwrap_or_default(),
+        html_url: r.html_url,
+        prerelease: r.prerelease,
+        assets: r
+            .assets
+            .into_iter()
+            .map(|a| ReleaseAsset {
+                name: a.name,
+                download_url: a.browser_download_url,
+                size: a.size,
+                download_count: a.download_count,
+            })
+            .collect(),
+    }
+}
+
+fn merge_latest_into_releases(
+    latest: Option<GithubRelease>,
+    list: Vec<GithubRelease>,
+) -> Vec<GithubRelease> {
+    let mut merged: Vec<GithubRelease> = Vec::with_capacity(list.len() + 1);
+    if let Some(rel) = latest {
+        merged.push(rel);
+    }
+    for item in list {
+        if !merged
+            .iter()
+            .any(|existing| existing.tag_name.eq_ignore_ascii_case(&item.tag_name))
+        {
+            merged.push(item);
+        }
+    }
+    merged
+}
+
+pub async fn fetch_latest_release() -> Result<GithubRelease, String> {
+    let url = format!(
+        "https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
+    );
+    let client = build_client(15)?;
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .await
+        .map_err(|e| format!("GitHub Releases bağlantısı başarısız: {e}"))?;
+
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        return Err(if code == 403 {
+            "GitHub API istek limiti aşıldı, biraz sonra tekrar deneyin.".into()
+        } else if code == 404 {
+            "Henüz yayımlanmış bir GitHub Release bulunamadı.".into()
+        } else {
+            format!("GitHub API hata döndürdü (HTTP {code}).")
+        });
+    }
+
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("Release yanıtı okunamadı: {e}"))?;
+    let raw: RawGhRelease = serde_json::from_str(&text)
+        .map_err(|e| format!("Release verisi ayrıştırılamadı: {e}"))?;
+    Ok(map_raw_release(raw))
+}
+
+async fn fetch_releases_list_only() -> Result<Vec<GithubRelease>, String> {
+    let url = format!(
+        "https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases?per_page=20"
+    );
+    let client = build_client(15)?;
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .await
+        .map_err(|e| format!("GitHub Releases bağlantısı başarısız: {e}"))?;
+
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        return Err(if code == 403 {
+            "GitHub API istek limiti aşıldı, biraz sonra tekrar deneyin.".into()
+        } else if code == 404 {
+            "Henüz yayımlanmış bir GitHub Release bulunamadı.".into()
+        } else {
+            format!("GitHub API hata döndürdü (HTTP {code}).")
+        });
+    }
+
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("Release yanıtı okunamadı: {e}"))?;
+
+    let raw: Vec<RawGhRelease> = serde_json::from_str(&text)
+        .map_err(|e| format!("Release verisi ayrıştırılamadı: {e}"))?;
+
+    Ok(raw
+        .into_iter()
+        .filter(|r| !r.draft)
+        .map(map_raw_release)
+        .collect())
+}
+
+pub async fn fetch_releases() -> Result<Vec<GithubRelease>, String> {
+    let (latest_res, list_res) = tokio::join!(fetch_latest_release(), fetch_releases_list_only());
+    match (latest_res, list_res) {
+        (Ok(latest), Ok(list)) => Ok(merge_latest_into_releases(Some(latest), list)),
+        (Err(_), Ok(list)) => Ok(list),
+        (Ok(latest), Err(_)) => Ok(vec![latest]),
+        (Err(_), Err(e)) => Err(e),
+    }
+}
+
+fn pick_installer_asset(assets: &[ReleaseAsset]) -> Option<&ReleaseAsset> {
+    assets
+        .iter()
+        .find(|a| {
+            let lower = a.name.to_lowercase();
+            lower.ends_with("-setup.exe") || lower.ends_with("_setup.exe")
+        })
+        .or_else(|| {
+            assets
+                .iter()
+                .find(|a| a.name.to_lowercase().ends_with(".exe"))
+        })
+}
+
+fn pick_checksum_asset(assets: &[ReleaseAsset]) -> Option<&ReleaseAsset> {
+    assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+}
+
+pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
+    let latest = match fetch_latest_release().await {
+        Ok(rel) => rel,
+        Err(_) => {
+            let releases = fetch_releases_list_only().await?;
+            releases
+                .iter()
+                .find(|r| !r.prerelease)
+                .or_else(|| releases.first())
+                .cloned()
+                .ok_or_else(|| "Henüz yayımlanmış sürüm bulunamadı.".to_string())?
+        }
+    };
+
+    let update_available = is_newer_version(&latest.tag_name, CURRENT_VERSION);
+    let asset = pick_installer_asset(&latest.assets);
+    let checksum = pick_checksum_asset(&latest.assets);
+
+    Ok(UpdateCheckResult {
+        current_version: format!("v{CURRENT_VERSION}"),
+        latest_version: latest.tag_name.clone(),
+        update_available,
+        release_name: latest.name.clone(),
+        release_notes: latest.body.clone(),
+        published_at: latest.published_at.clone(),
+        download_url: asset.map(|a| a.download_url.clone()),
+        asset_name: asset.map(|a| a.name.clone()),
+        asset_size: asset.map(|a| a.size),
+        checksum_url: checksum.map(|c| c.download_url.clone()),
+        html_url: latest.html_url.clone(),
+    })
+}
+
+fn parse_expected_sha256(sums_text: &str, asset_name: &str) -> Option<String> {
+    let cleaned = sums_text.trim_start_matches('\u{feff}');
+    for line in cleaned.lines() {
+        let trimmed = line.trim().trim_start_matches('\u{feff}');
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let hash = parts.next()?;
+        let file = parts.next()?.trim_start_matches('*');
+        if file.eq_ignore_ascii_case(asset_name) && hash.len() == 64 {
+            return Some(hash.to_lowercase());
+        }
+    }
+    None
+}
+
+pub async fn download_installer(
+    app: &AppHandle,
+    download_url: &str,
+    asset_name: &str,
+    checksum_url: Option<&str>,
+) -> Result<(PathBuf, Option<String>, bool), String> {
+    let allowed_prefix = format!(
+        "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/"
+    );
+    if !download_url.starts_with(&allowed_prefix) {
+        return Err("Yalnızca resmi peepDPI GitHub Releases bağlantıları indirilebilir.".into());
+    }
+    if let Some(cs_url) = checksum_url {
+        if !cs_url.starts_with(&allowed_prefix) {
+            return Err("Geçersiz SHA256SUMS.txt bağlantı kaynağı.".into());
+        }
+    }
+
+    let safe_name: String = asset_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '))
+        .collect();
+    if !safe_name.to_lowercase().ends_with(".exe") {
+        return Err("Güncelleme dosyası geçerli bir .exe kurulum paketi değil.".into());
+    }
+
+    let update_dir = std::env::temp_dir().join("peepDPI-update");
+    tokio::fs::create_dir_all(&update_dir)
+        .await
+        .map_err(|e| format!("Geçici güncelleme klasörü oluşturulamadı: {e}"))?;
+    let dest_path = update_dir.join(&safe_name);
+
+    let _ = app.emit(
+        "update-download-progress",
+        UpdateDownloadProgress {
+            downloaded: 0,
+            total: None,
+            percent: 0.0,
+            status: "Güncelleme indiriliyor...".into(),
+        },
+    );
+
+    let client = build_client(300)?;
+    let mut resp = client
+        .get(download_url)
+        .send()
+        .await
+        .map_err(|e| format!("İndirme başlatılamadı: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "İndirme başarısız oldu (HTTP {}).",
+            resp.status().as_u16()
+        ));
+    }
+
+    let total = resp.content_length();
+    let mut file = tokio::fs::File::create(&dest_path)
+        .await
+        .map_err(|e| format!("Kurulum dosyası oluşturulamadı: {e}"))?;
+
+    let mut hasher = Sha256::new();
+    let mut downloaded: u64 = 0;
+    let mut last_emit = Instant::now();
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("İndirme sırasında bağlantı kesildi: {e}"))?
+    {
+        hasher.update(&chunk);
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| format!("Dosyaya yazılamadı: {e}"))?;
+        downloaded += chunk.len() as u64;
+
+        if last_emit.elapsed() >= Duration::from_millis(80) {
+            let percent = total
+                .map(|t| {
+                    if t > 0 {
+                        (downloaded as f64 / t as f64) * 100.0
+                    } else {
+                        0.0
+                    }
+                })
+                .unwrap_or(0.0);
+            let _ = app.emit(
+                "update-download-progress",
+                UpdateDownloadProgress {
+                    downloaded,
+                    total,
+                    percent,
+                    status: "İndiriliyor...".into(),
+                },
+            );
+            last_emit = Instant::now();
+        }
+    }
+
+    file.flush()
+        .await
+        .map_err(|e| format!("Dosya tamamlanamadı: {e}"))?;
+    drop(file);
+
+    let digest = hasher.finalize();
+    let actual_hash: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let mut verified = false;
+
+    if let Some(cs_url) = checksum_url {
+        let _ = app.emit(
+            "update-download-progress",
+            UpdateDownloadProgress {
+                downloaded,
+                total: total.or(Some(downloaded)),
+                percent: 100.0,
+                status: "SHA-256 bütünlüğü doğrulanıyor...".into(),
+            },
+        );
+
+        let cs_resp = client
+            .get(cs_url)
+            .send()
+            .await
+            .map_err(|e| format!("SHA256SUMS.txt indirilemedi: {e}"))?;
+
+        if cs_resp.status().is_success() {
+            let sums_text = cs_resp
+                .text()
+                .await
+                .map_err(|e| format!("SHA256SUMS.txt okunamadı: {e}"))?;
+            if let Some(expected_hash) = parse_expected_sha256(&sums_text, asset_name) {
+                if expected_hash != actual_hash {
+                    let _ = tokio::fs::remove_file(&dest_path).await;
+                    return Err(format!(
+                        "SHA-256 doğrulaması başarısız! Dosya bozulmuş veya değiştirilmiş olabilir. Beklenen: {}, Hesaplanan: {}. Kurulum güvenlik nedeniyle iptal edildi.",
+                        &expected_hash[..12],
+                        &actual_hash[..12]
+                    ));
+                }
+                verified = true;
+            }
+        }
+    }
+
+    let _ = app.emit(
+        "update-download-progress",
+        UpdateDownloadProgress {
+            downloaded,
+            total: total.or(Some(downloaded)),
+            percent: 100.0,
+            status: if verified {
+                "SHA-256 doğrulandı — otomatik güncelleniyor ve yeniden başlatılıyor...".into()
+            } else {
+                "Otomatik güncelleniyor ve yeniden başlatılıyor...".into()
+            },
+        },
+    );
+
+    Ok((dest_path, Some(actual_hash), verified))
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((bytes.len() + 2) / 3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn encode_powershell_utf16le_base64(script: &str) -> String {
+    let mut utf16_bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    encode_base64(&utf16_bytes)
+}
+
+#[cfg(windows)]
+fn ps_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+#[cfg(windows)]
+pub fn launch_inplace_update(
+    installer_path: &Path,
+    reconnect_after: bool,
+    is_admin: bool,
+) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    // NOTE: Do NOT combine DETACHED_PROCESS (0x00000008) with CREATE_NO_WINDOW for powershell.exe;
+    // Windows PowerShell 5.1 silently exits before running -EncodedCommand when detached from console host.
+    // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP hides the window cleanly and survives parent exit.
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+
+    let current_pid = std::process::id();
+    let current_exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let installer_str = installer_path.to_string_lossy().to_string();
+    let log_path = std::env::temp_dir()
+        .join("peepDPI-update")
+        .join("update.log")
+        .to_string_lossy()
+        .to_string();
+
+    let args_literal = if reconnect_after {
+        "@('--updated', '--autoconnect')"
+    } else {
+        "@('--updated')"
+    };
+
+    let script = format!(
+        r#"$ErrorActionPreference = 'SilentlyContinue'
+$oldPid = {current_pid}
+$installer = {installer_q}
+$fallbackExe = {fallback_q}
+$logFile = {log_q}
+$launchArgs = {args_literal}
+$isAdmin = {is_admin_ps}
+
+function Write-Log($msg) {{
+  try {{
+    $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    Add-Content -LiteralPath $logFile -Value "[$ts] $msg" -Encoding UTF8
+  }} catch {{}}
+}}
+
+Write-Log "peepDPI otomatik guncelleme baslatildi (oldPid=$oldPid, isAdmin=$isAdmin)"
+
+for ($i = 0; $i -lt 100; $i++) {{
+  if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}
+  Start-Sleep -Milliseconds 150
+}}
+Start-Sleep -Milliseconds 500
+
+$exitCode = -1
+for ($attempt = 1; $attempt -le 2; $attempt++) {{
+  Write-Log "NSIS sessiz otomatik guncelleme denemesi #$attempt (/S /UPDATE)"
+  try {{
+    if ($isAdmin) {{
+      $p = Start-Process -FilePath $installer -ArgumentList '/S', '/UPDATE' -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop
+    }} else {{
+      $p = Start-Process -FilePath $installer -ArgumentList '/S', '/UPDATE' -Verb RunAs -Wait -PassThru -ErrorAction Stop
+    }}
+    if ($null -ne $p) {{ $exitCode = [int]$p.ExitCode }}
+  }} catch {{
+    Write-Log "Kurulum baslatma hatasi: $($_.Exception.Message)"
+    $exitCode = -1
+  }}
+  Write-Log "NSIS cikis kodu: $exitCode"
+  if ($exitCode -eq 0) {{ break }}
+  Start-Sleep -Milliseconds 1500
+}}
+
+if ($exitCode -ne 0) {{
+  Write-Log "Sessiz guncelleme basarisiz ($exitCode), pasif kurulum (/P /UPDATE) aciliyor"
+  try {{
+    $p2 = Start-Process -FilePath $installer -ArgumentList '/P', '/UPDATE' -Wait -PassThru -ErrorAction Stop
+    if ($null -ne $p2) {{ $exitCode = [int]$p2.ExitCode }}
+  }} catch {{
+    Write-Log "Pasif kurulum hatasi: $($_.Exception.Message)"
+  }}
+}}
+
+$targetExe = $null
+foreach ($regPath in @('HKLM:\Software\peepdpi\peepDPI', 'HKLM:\Software\WOW6432Node\peepdpi\peepDPI')) {{
+  try {{
+    $regDir = (Get-ItemProperty -Path $regPath -ErrorAction SilentlyContinue).'(default)'
+    if ($regDir) {{
+      $cand = Join-Path $regDir 'peepdpi.exe'
+      if (Test-Path -LiteralPath $cand) {{
+        $targetExe = $cand
+        break
+      }}
+    }}
+  }} catch {{}}
+}}
+
+if (-not $targetExe) {{
+  $pf = Join-Path $env:ProgramFiles 'peepDPI\peepdpi.exe'
+  if (Test-Path -LiteralPath $pf) {{ $targetExe = $pf }}
+}}
+if (-not $targetExe -and $fallbackExe -and (Test-Path -LiteralPath $fallbackExe)) {{
+  $targetExe = $fallbackExe
+}}
+
+if ($targetExe) {{
+  $workDir = Split-Path -Parent $targetExe
+  Write-Log "Uygulama yeniden baslatiliyor: $targetExe ($($launchArgs -join ' '))"
+  try {{
+    Start-Process -FilePath $targetExe -ArgumentList $launchArgs -WorkingDirectory $workDir -ErrorAction Stop
+  }} catch {{
+    Write-Log "Yeniden baslatma hatasi: $($_.Exception.Message)"
+  }}
+}} else {{
+  Write-Log "HATA: Yeniden baslatilacak peepdpi.exe bulunamadi."
+}}
+
+if ($exitCode -eq 0) {{
+  Start-Sleep -Milliseconds 500
+  Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue
+}}
+"#,
+        current_pid = current_pid,
+        installer_q = ps_single_quote(&installer_str),
+        fallback_q = ps_single_quote(&current_exe),
+        log_q = ps_single_quote(&log_path),
+        args_literal = args_literal,
+        is_admin_ps = if is_admin { "$true" } else { "$false" },
+    );
+
+    let encoded = encode_powershell_utf16le_base64(&script);
+    let ps_exe = std::env::var("SystemRoot")
+        .map(|root| {
+            PathBuf::from(root)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        })
+        .ok()
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+
+    Command::new(ps_exe)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-EncodedCommand",
+            &encoded,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+        .map_err(|e| format!("Otomatik güncelleme yardımcısı başlatılamadı: {e}"))?;
+
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn launch_inplace_update(
+    _installer_path: &Path,
+    _reconnect_after: bool,
+    _is_admin: bool,
+) -> Result<(), String> {
+    Err("Yalnızca Windows desteklenir.".into())
+}
+
+#[cfg(windows)]
+pub fn open_repo_url(url: &str) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let allowed = url.starts_with(REPO_URL)
+        || url.starts_with("https://github.com/peepDPI/")
+        || url.starts_with("https://peepdpi.com");
+    if !allowed {
+        return Err("Yalnızca resmi peepDPI bağlantıları açılabilir.".into());
+    }
+
+    let verb: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+    let target: Vec<u16> = OsStr::new(url).encode_wide().chain(Some(0)).collect();
+
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (res as isize) <= 32 {
+        return Err("Tarayıcı açılamadı.".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn open_repo_url(_url: &str) -> Result<(), String> {
+    Err("Yalnızca Windows desteklenir.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_newer_version() {
+        assert!(is_newer_version("v1.0.2", "1.0.1"));
+        assert!(is_newer_version("1.1.0", "1.0.9"));
+        assert!(!is_newer_version("v1.0.2", "1.0.2"));
+        assert!(!is_newer_version("v1.0.1", "1.0.2"));
+    }
+
+    #[test]
+    fn test_parse_expected_sha256_handles_bom() {
+        let hash = "fcfb2e84f49b2ba2cca5369a8d099db3db7a208668252b51d643b76750395224";
+        let with_bom = format!("\u{feff}{hash}  peepDPI_1.0.2_x64-setup.exe\n");
+        assert_eq!(
+            parse_expected_sha256(&with_bom, "peepDPI_1.0.2_x64-setup.exe"),
+            Some(hash.to_string())
+        );
+    }
+
+    #[test]
+    fn test_encode_powershell_utf16le_base64() {
+        // "hi" in UTF-16LE is [0x68, 0x00, 0x69, 0x00] -> "aABpAA=="
+        assert_eq!(encode_powershell_utf16le_base64("hi"), "aABpAA==");
+        // "a" in UTF-16LE is [0x61, 0x00] -> "YQA="
+        assert_eq!(encode_powershell_utf16le_base64("a"), "YQA=");
+        // "abc" in UTF-16LE is [0x61,0,0x62,0,0x63,0] -> "YQBiAGMA"
+        assert_eq!(encode_powershell_utf16le_base64("abc"), "YQBiAGMA");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_hidden_powershell_encoded_command_executes() {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+
+        let marker = std::env::temp_dir().join(format!(
+            "peepdpi-ps-test-{}.txt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&marker);
+
+        let script = format!(
+            "Set-Content -LiteralPath {} -Value 'UPDATER_OK' -Encoding UTF8",
+            ps_single_quote(&marker.to_string_lossy())
+        );
+        let encoded = encode_powershell_utf16le_base64(&script);
+
+        let status = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-EncodedCommand",
+                &encoded,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+            .status()
+            .expect("spawn powershell");
+
+        assert!(status.success());
+        let content = std::fs::read_to_string(&marker).expect("marker file should exist");
+        assert!(content.contains("UPDATER_OK"));
+        let _ = std::fs::remove_file(&marker);
+    }
+}

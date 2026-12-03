@@ -1,0 +1,1366 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  Bell,
+  Check,
+  Copy,
+  Download,
+  ExternalLink,
+  FileDown,
+  FileUp,
+  Globe,
+  History,
+  Keyboard,
+  Loader2,
+  Monitor,
+  Moon,
+  Palette,
+  RefreshCw,
+  RotateCcw,
+  Server,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sun,
+  Zap,
+} from "lucide-react";
+import peepLogo from "../assets/peeplogo.png";
+import { APP_VERSION, GITHUB_REPO_URL } from "../changelog";
+import { useI18n } from "../i18n";
+import type {
+  AppSettings,
+  AppStatus,
+  LanguageMode,
+  TabId,
+  ThemeMode,
+  UpdateCheckResult,
+  UpdateDownloadProgress,
+} from "../types";
+
+interface SettingsViewProps {
+  settings: AppSettings;
+  status: AppStatus | null;
+  updateCheck: UpdateCheckResult | null;
+  checkingUpdate: boolean;
+  downloadingUpdate: boolean;
+  downloadProgress: UpdateDownloadProgress | null;
+  onUpdateSettings: (next: AppSettings) => void;
+  onToggleAutostart: (enabled: boolean) => Promise<void>;
+  onCheckUpdates: () => void;
+  onInstallUpdate: (
+    downloadUrl: string,
+    assetName: string,
+    checksumUrl?: string | null
+  ) => void;
+  onOpenExternal: (url: string) => void;
+  onRelaunchAdmin: () => void;
+  onNavigate: (tab: TabId) => void;
+  onOpenOnboarding: () => void;
+  onSendTestNotification: () => Promise<void>;
+  onExportSettings: () => Promise<void>;
+  onImportSettings: (jsonText: string) => Promise<void>;
+  onResetSettings: () => Promise<void>;
+}
+
+type SettingsSubTab = "appearance" | "automation" | "general" | "updates";
+
+const HOTKEY_PRESETS = ["Ctrl+Alt+P", "Ctrl+Shift+D", "Alt+F10"];
+
+function formatKeyEventToShortcut(e: KeyboardEvent): string | null {
+  const mods: string[] = [];
+  if (e.ctrlKey) mods.push("Ctrl");
+  if (e.altKey) mods.push("Alt");
+  if (e.shiftKey) mods.push("Shift");
+  if (mods.length === 0) return null;
+
+  const code = e.code;
+  let key: string | null = null;
+  if (/^Key[A-Z]$/.test(code)) {
+    key = code.slice(3);
+  } else if (/^Digit[0-9]$/.test(code)) {
+    key = code.slice(5);
+  } else if (/^F([1-9]|1[0-2])$/.test(code)) {
+    key = code;
+  } else if (code === "Space") {
+    key = "Space";
+  } else if (
+    ["Home", "End", "Insert", "Delete", "PageUp", "PageDown"].includes(code)
+  ) {
+    key = code;
+  }
+  if (!key) return null;
+  return [...mods, key].join("+");
+}
+
+function ToggleSwitch({
+  checked,
+  disabled,
+  onChange,
+}: {
+  checked: boolean;
+  disabled?: boolean;
+  onChange: (val: boolean) => void;
+}) {
+  return (
+    <label
+      className={`relative inline-flex items-center shrink-0 ${
+        disabled ? "opacity-50 cursor-not-allowed" : "cursor-pointer"
+      }`}
+    >
+      <input
+        type="checkbox"
+        checked={checked}
+        disabled={disabled}
+        onChange={(e) => onChange(e.target.checked)}
+        className="sr-only peer"
+      />
+      <div className="w-11 h-6 rounded-full bg-zinc-200 dark:bg-zinc-800 peer-checked:bg-zinc-950 dark:peer-checked:bg-white transition-colors after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:w-5 after:h-5 after:rounded-full after:bg-white dark:after:bg-black peer-checked:after:bg-white dark:peer-checked:after:bg-black after:shadow-sm after:transition-transform peer-checked:after:translate-x-5" />
+    </label>
+  );
+}
+
+export function SettingsView({
+  settings,
+  status,
+  updateCheck,
+  checkingUpdate,
+  downloadingUpdate,
+  downloadProgress,
+  onUpdateSettings,
+  onToggleAutostart,
+  onCheckUpdates,
+  onInstallUpdate,
+  onOpenExternal,
+  onRelaunchAdmin,
+  onNavigate,
+  onOpenOnboarding,
+  onSendTestNotification,
+  onExportSettings,
+  onImportSettings,
+  onResetSettings,
+}: SettingsViewProps) {
+  const { tr } = useI18n();
+  const [subTab, setSubTab] = useState<SettingsSubTab>("appearance");
+  const [testUrlDraft, setTestUrlDraft] = useState(
+    settings.testUrl || "https://discord.com"
+  );
+  const [savedUrl, setSavedUrl] = useState(false);
+  const [copiedPath, setCopiedPath] = useState(false);
+  const [autostartBusy, setAutostartBusy] = useState(false);
+  const [recordingHotkey, setRecordingHotkey] = useState(false);
+  const [notifTestBusy, setNotifTestBusy] = useState(false);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
+
+  const SETTINGS_TABS: Array<{
+    id: SettingsSubTab;
+    label: string;
+    icon: typeof Palette;
+  }> = [
+    { id: "appearance", label: tr("Görünüm & Dil", "Appearance & Language"), icon: Palette },
+    { id: "automation", label: tr("Otomasyon & Kısayol", "Automation & Hotkey"), icon: Zap },
+    { id: "general", label: tr("Genel & Yedek", "General & Backup"), icon: SlidersHorizontal },
+    { id: "updates", label: tr("Güncelleme & Hakkında", "Updates & About"), icon: Download },
+  ];
+
+  const THEME_OPTIONS: Array<{
+    id: ThemeMode;
+    title: string;
+    desc: string;
+    icon: typeof Sun;
+  }> = [
+    {
+      id: "dark",
+      title: tr("Koyu Mod", "Dark Mode"),
+      desc: tr(
+        "Derin siyah yüzeyler ve yüksek kontrastlı beyaz vurgu.",
+        "Deep black surfaces with crisp high-contrast white accents."
+      ),
+      icon: Moon,
+    },
+    {
+      id: "light",
+      title: tr("Açık Mod", "Light Mode"),
+      desc: tr(
+        "Saf beyaz yüzeyler ve keskin siyah tipografi.",
+        "Clean pure white surfaces with sharp monochrome typography."
+      ),
+      icon: Sun,
+    },
+    {
+      id: "system",
+      title: tr("Sistem Teması", "System Theme"),
+      desc: tr(
+        "Windows açık/koyu tema ayarına otomatik uyum sağlar.",
+        "Automatically follows your Windows Light/Dark theme."
+      ),
+      icon: Monitor,
+    },
+  ];
+
+  const LANGUAGE_OPTIONS: Array<{
+    id: LanguageMode;
+    title: string;
+    desc: string;
+  }> = [
+    {
+      id: "system",
+      title: tr("Sistem Dili (Otomatik)", "System Language (Auto)"),
+      desc: tr(
+        "Windows dilinize göre Türkçe veya İngilizce otomatik seçilir.",
+        "Automatically matches your Windows OS language (Turkish or English)."
+      ),
+    },
+    {
+      id: "tr",
+      title: "Türkçe",
+      desc: tr(
+        "Tüm arayüz, bildirimler ve profil açıklamaları Türkçe gösterilir.",
+        "Display the entire interface and profile descriptions in Turkish."
+      ),
+    },
+    {
+      id: "en",
+      title: "English",
+      desc: tr(
+        "Tüm arayüz ve profil açıklamaları İngilizce gösterilir.",
+        "Display the entire interface and profile descriptions in English."
+      ),
+    },
+  ];
+
+  useEffect(() => {
+    setTestUrlDraft(settings.testUrl || "https://discord.com");
+  }, [settings.testUrl]);
+
+  useEffect(() => {
+    if (!recordingHotkey) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape") {
+        setRecordingHotkey(false);
+        return;
+      }
+      const combo = formatKeyEventToShortcut(e);
+      if (combo) {
+        setRecordingHotkey(false);
+        onUpdateSettings({
+          ...settings,
+          hotkeyEnabled: true,
+          hotkeyShortcut: combo,
+        });
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [recordingHotkey, onUpdateSettings, settings]);
+
+  const handleTestNotification = async () => {
+    setNotifTestBusy(true);
+    try {
+      await onSendTestNotification();
+    } finally {
+      setNotifTestBusy(false);
+    }
+  };
+
+  const handleSaveTestUrl = () => {
+    const cleaned = testUrlDraft.trim() || "https://discord.com";
+    onUpdateSettings({ ...settings, testUrl: cleaned });
+    setSavedUrl(true);
+    setTimeout(() => setSavedUrl(false), 1600);
+  };
+
+  const handleCopyBinaryDir = async () => {
+    if (!status?.binaryDir) return;
+    await navigator.clipboard.writeText(status.binaryDir);
+    setCopiedPath(true);
+    setTimeout(() => setCopiedPath(false), 1800);
+  };
+
+  const handleAutostart = async (val: boolean) => {
+    setAutostartBusy(true);
+    try {
+      await onToggleAutostart(val);
+    } finally {
+      setAutostartBusy(false);
+    }
+  };
+
+  const handleExport = async () => {
+    setBackupBusy(true);
+    try {
+      await onExportSettings();
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleImportFileChange = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setBackupBusy(true);
+    try {
+      const text = await file.text();
+      await onImportSettings(text);
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleConfirmReset = async () => {
+    setResetBusy(true);
+    try {
+      await onResetSettings();
+      setConfirmReset(false);
+    } finally {
+      setResetBusy(false);
+    }
+  };
+
+  const currentLangSetting: LanguageMode = settings.language || "system";
+
+  return (
+    <div className="space-y-5 max-w-4xl mx-auto">
+      {/* Header */}
+      <div>
+        <h2 className="text-lg font-semibold text-zinc-950 dark:text-white tracking-tight">
+          {tr("Ayarlar", "Settings")}
+        </h2>
+        <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+          {tr(
+            "Görünüm, dil, başlangıç otomasyonu, yedekleme ve güncelleme tercihlerini yönetin.",
+            "Manage appearance, language, startup automation, JSON backup, and update preferences."
+          )}
+        </p>
+      </div>
+
+      {/* Internal Sub-Tabs */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 p-1.5 rounded-2xl bg-white dark:bg-[#0f0f11] border border-zinc-200 dark:border-zinc-800">
+        {SETTINGS_TABS.map((tab) => {
+          const Icon = tab.icon;
+          const active = subTab === tab.id;
+          const showUpdateBadge =
+            tab.id === "updates" &&
+            !status?.isStoreBuild &&
+            Boolean(updateCheck?.updateAvailable);
+
+          return (
+            <button
+              key={tab.id}
+              onClick={() => setSubTab(tab.id)}
+              className={`flex items-center justify-center gap-2 px-3 py-2 rounded-xl text-xs font-medium transition-all cursor-pointer ${
+                active
+                  ? "bg-zinc-950 text-white dark:bg-white dark:text-black shadow-sm"
+                  : "text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-white hover:bg-zinc-100 dark:hover:bg-zinc-900"
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">{tab.label}</span>
+              {showUpdateBadge && (
+                <span
+                  className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-md shrink-0 ${
+                    active
+                      ? "bg-white/20 text-white dark:bg-black/15 dark:text-black"
+                      : "bg-zinc-950 text-white dark:bg-white dark:text-black"
+                  }`}
+                >
+                  {tr("Yeni", "New")}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* TAB 1: Appearance, Language & Window Behavior */}
+      {subTab === "appearance" && (
+        <div className="space-y-4">
+          <section className="rounded-2xl bg-white dark:bg-[#0f0f11] border border-zinc-200 dark:border-zinc-800 p-5 space-y-4">
+            <div>
+              <h3 className="text-sm font-semibold text-zinc-950 dark:text-white">
+                {tr("Görünüm ve Tema", "Appearance & Theme")}
+              </h3>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                {tr(
+                  "Monokrom siyah-beyaz arayüz ve özel başlık çubuğu için görünüm seçin.",
+                  "Choose your monochrome theme for the interface and custom window titlebar."
+                )}
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              {THEME_OPTIONS.map((opt) => {
+                const Icon = opt.icon;
+                const active = settings.theme === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    onClick={() =>
+                      onUpdateSettings({ ...settings, theme: opt.id })
+                    }
+                    className={`text-left rounded-2xl p-4 border transition-all cursor-pointer ${
+                      active
+                        ? "bg-zinc-950 text-white border-zinc-950 dark:bg-white dark:text-black dark:border-white shadow-sm"
+                        : "bg-zinc-50 dark:bg-black border-zinc-200 dark:border-zinc-800 hover:border-zinc-400 dark:hover:border-zinc-600"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <div
+                        className={`w-8 h-8 rounded-xl flex items-center justify-center ${
+                          active
+                            ? "bg-white/15 text-white dark:bg-black/10 dark:text-black"
+                            : "bg-zinc-200/80 dark:bg-zinc-900 text-zinc-800 dark:text-zinc-200"
+                        }`}
+                      >
+                        <Icon className="w-4 h-4" />
+                      </div>
+                      <div
+                        className={`w-4 h-4 rounded-full border flex items-center justify-center ${
+                          active
+                            ? "bg-white border-white text-black dark:bg-black dark:border-black dark:text-white"
+                            : "border-zinc-300 dark:border-zinc-700"
+                        }`}
+                      >
+                        {active && (
+                          <Check className="w-2.5 h-2.5 stroke-[3]" />
+                        )}
+                      </div>
+                    </div>
+                    <div className="text-xs font-semibold mt-3">
+                      {opt.title}
+                    </div>
+                    <p
+                      className={`text-[11px] mt-1 leading-relaxed ${
+                        active
+                          ? "text-zinc-300 dark:text-zinc-600"
+                          : "text-zinc-500 dark:text-zinc-400"
+                      }`}
+                    >
+                      {opt.desc}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* v1.0.7 Language Selector */}
+          <section className="rounded-2xl bg-white dark:bg-[#0f0f11] border border-zinc-200 dark:border-zinc-800 p-5 space-y-4">
+            <div className="flex items-center gap-2">
+              <Globe className="w-4 h-4 text-zinc-900 dark:text-white" />
+              <div>
+                <h3 className="text-sm font-semibold text-zinc-950 dark:text-white">
+                  {tr("Uygulama Dili", "Application Language")}
+                </h3>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                  {tr(
+                    "Türkçe ve İngilizce arasında anında geçiş yapın veya Windows sistem dilini takip edin.",
+                    "Switch instantly between Turkish and English, or follow your Windows language automatically."
+                  )}
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              {LANGUAGE_OPTIONS.map((opt) => {
+                const active = currentLangSetting === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() =>
+                      onUpdateSettings({ ...settings, language: opt.id })
+                    }
+                    className={`text-left rounded-2xl p-4 border transition-all cursor-pointer ${
+                      active
+                        ? "bg-zinc-950 text-white border-zinc-950 dark:bg-white dark:text-black dark:border-white shadow-sm"
+                        : "bg-zinc-50 dark:bg-black border-zinc-200 dark:border-zinc-800 hover:border-zinc-400 dark:hover:border-zinc-600"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold">{opt.title}</span>
+                      <div
+                        className={`w-4 h-4 rounded-full border flex items-center justify-center ${
+                          active
+                            ? "bg-white border-white text-black dark:bg-black dark:border-black dark:text-white"
+                            : "border-zinc-300 dark:border-zinc-700"
+                        }`}
+                      >
+                        {active && (
+                          <Check className="w-2.5 h-2.5 stroke-[3]" />
+                        )}
+                      </div>
+                    </div>
+                    <p
+                      className={`text-[11px] mt-1.5 leading-relaxed ${
+                        active
+                          ? "text-zinc-300 dark:text-zinc-600"
+                          : "text-zinc-500 dark:text-zinc-400"
+                      }`}
+                    >
+                      {opt.desc}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          <section className="rounded-2xl bg-white dark:bg-[#0f0f11] border border-zinc-200 dark:border-zinc-800 divide-y divide-zinc-200 dark:divide-zinc-800">
+            <div className="px-5 py-3.5">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500">
+                {tr("Pencere & Sistem Tepsisi", "Window & System Tray")}
+              </h3>
+            </div>
+
+            <div className="p-5 flex items-center justify-between gap-4">
+              <div>
+                <h4 className="text-sm font-semibold text-zinc-950 dark:text-white">
+                  {tr(
+                    "Kapatınca Sistem Tepsisine Küçült",
+                    "Minimize to System Tray on Close"
+                  )}
+                </h4>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                  {tr(
+                    "Pencere kapatıldığında peepDPI kapanmaz, sağ altta sistem tepsisinde çalışmaya devam eder.",
+                    "Closing the window hides peepDPI to the system tray instead of exiting."
+                  )}
+                </p>
+              </div>
+              <ToggleSwitch
+                checked={settings.minimizeToTray}
+                onChange={(minimizeToTray) =>
+                  onUpdateSettings({ ...settings, minimizeToTray })
+                }
+              />
+            </div>
+
+            <div className="p-5 flex items-center justify-between gap-4">
+              <div>
+                <h4 className="text-sm font-semibold text-zinc-950 dark:text-white">
+                  {tr(
+                    "Sistem Tepsisinde Küçültülmüş Başla",
+                    "Start Minimized to System Tray"
+                  )}
+                </h4>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                  {tr(
+                    "Uygulama açıldığında pencereyi göstermeden doğrudan sistem tepsisine yerleşir.",
+                    "Starts directly in the system tray without showing the main window."
+                  )}
+                </p>
+              </div>
+              <ToggleSwitch
+                checked={settings.startMinimizedToTray}
+                onChange={(startMinimizedToTray) =>
+                  onUpdateSettings({ ...settings, startMinimizedToTray })
+                }
+              />
+            </div>
+
+            <div className="px-5 py-3 bg-zinc-50/70 dark:bg-black/40 text-[11px] text-zinc-500 dark:text-zinc-400 rounded-b-2xl">
+              {tr(
+                "Pencere boyutu, konumu ve tam ekran durumu her değiştiğinde otomatik hatırlanır; ikinci ekran çıkarılırsa pencere güvenle ana ekrana ortalanır.",
+                "Window size, coordinates, and maximized state are persisted automatically with multi-monitor safety."
+              )}
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* TAB 2: Startup, Watchdog, Sleep/Network Recovery, Global Hotkey & Notifications */}
+      {subTab === "automation" && (
+        <div className="space-y-4">
+          <section className="rounded-2xl bg-white dark:bg-[#0f0f11] border border-zinc-200 dark:border-zinc-800 divide-y divide-zinc-200 dark:divide-zinc-800">
+            <div className="px-5 py-3.5">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500">
+                {tr("Başlangıç & Otomasyon (Anlık Mod)", "Startup & Automation (Instant Mode)")}
+              </h3>
+            </div>
+
+            <div className="p-5 flex items-center justify-between gap-4">
+              <div>
+                <h4 className="text-sm font-semibold text-zinc-950 dark:text-white">
+                  {tr(
+                    "Windows Başlangıcında Tepside Otomatik Başlat (UAC'siz)",
+                    "Auto-Start in System Tray on Windows Login (UAC-Free)"
+                  )}
+                </h4>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                  {tr(
+                    "Windows Görev Zamanlayıcı ile oturum açıldığında UAC onayı istemeden sistem tepsisinde sessizce başlar ve bağlanır.",
+                    "Uses Windows Task Scheduler to launch silently in the tray at logon without a UAC prompt."
+                  )}
+                </p>
+              </div>
+              <ToggleSwitch
+                checked={Boolean(status?.autostartEnabled)}
+                disabled={autostartBusy || !status?.isAdmin}
+                onChange={handleAutostart}
+              />
+            </div>
+
+            <div className="p-5 flex items-center justify-between gap-4">
+              <div>
+                <h4 className="text-sm font-semibold text-zinc-950 dark:text-white">
+                  {tr(
+                    "Uygulama Açılışında Otomatik Bağlan",
+                    "Auto-Connect on Application Launch"
+                  )}
+                </h4>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                  {tr(
+                    "peepDPI her açıldığında seçili profili otomatik olarak Anlık Modda başlatır.",
+                    "Automatically starts the selected profile in Instant Mode whenever peepDPI opens."
+                  )}
+                </p>
+              </div>
+              <ToggleSwitch
+                checked={settings.autoConnectOnLaunch}
+                onChange={(autoConnectOnLaunch) =>
+                  onUpdateSettings({ ...settings, autoConnectOnLaunch })
+                }
+              />
+            </div>
+
+            <div className="p-5 flex items-center justify-between gap-4">
+              <div>
+                <div className="flex items-center gap-2">
+                  <h4 className="text-sm font-semibold text-zinc-950 dark:text-white">
+                    {tr("Otomatik Yeniden Başlatma (Watchdog)", "Auto-Restart Watchdog")}
+                  </h4>
+                  {status && status.watchdogRestarts > 0 && (
+                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400">
+                      {status.watchdogRestarts} {tr("kurtarma", "recoveries")}
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                  {tr(
+                    "Anlık Mod çalışırken motor beklenmedik şekilde kapanırsa otomatik olarak yeniden başlatır (en fazla 5 deneme).",
+                    "Automatically restarts the engine if it exits unexpectedly while Instant Mode is active (up to 5 retries)."
+                  )}
+                </p>
+              </div>
+              <ToggleSwitch
+                checked={settings.watchdogEnabled}
+                onChange={(watchdogEnabled) =>
+                  onUpdateSettings({ ...settings, watchdogEnabled })
+                }
+              />
+            </div>
+
+            <div className="p-5 flex items-center justify-between gap-4">
+              <div>
+                <h4 className="text-sm font-semibold text-zinc-950 dark:text-white">
+                  {tr(
+                    "Uyku Modu & Ağ Değişikliğinde Otomatik Yenileme",
+                    "Auto-Refresh After Sleep & Network Switches"
+                  )}
+                </h4>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                  {tr(
+                    "Bilgisayar uykudan uyandığında veya Wi-Fi / Ethernet ağı değiştiğinde WinDivert ve GoodbyeDPI bağlantısını otomatik tazeleyerek kopmaları önler.",
+                    "Automatically refreshes WinDivert and GoodbyeDPI when resuming from Sleep/Hibernate or switching Wi-Fi/Ethernet networks."
+                  )}
+                </p>
+              </div>
+              <ToggleSwitch
+                checked={settings.autoRecoverNetwork}
+                onChange={(autoRecoverNetwork) =>
+                  onUpdateSettings({ ...settings, autoRecoverNetwork })
+                }
+              />
+            </div>
+          </section>
+
+          {/* Global Hotkey Card */}
+          <section className="rounded-2xl bg-white dark:bg-[#0f0f11] border border-zinc-200 dark:border-zinc-800 divide-y divide-zinc-200 dark:divide-zinc-800">
+            <div className="px-5 py-3.5 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Keyboard className="w-3.5 h-3.5 text-zinc-700 dark:text-zinc-300" />
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500">
+                  {tr(
+                    "Global Kısayol Tuşu (Arka Plandan Bağlan / Kes)",
+                    "Global Hotkey (Background Connect / Disconnect)"
+                  )}
+                </h3>
+              </div>
+              <span
+                className={`text-[10px] font-mono font-semibold px-2 py-0.5 rounded-md ${
+                  settings.hotkeyEnabled && status?.hotkeyRegistered
+                    ? "bg-zinc-950 text-white dark:bg-white dark:text-black"
+                    : "bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400"
+                }`}
+              >
+                {!settings.hotkeyEnabled
+                  ? tr("Kapalı", "Disabled")
+                  : status?.hotkeyRegistered
+                  ? `${tr("Aktif", "Active")} · ${status.hotkeyShortcut}`
+                  : status?.hotkeyError
+                  ? tr("Çakışma", "Conflict")
+                  : settings.hotkeyShortcut}
+              </span>
+            </div>
+
+            <div className="p-5 flex items-center justify-between gap-4">
+              <div>
+                <h4 className="text-sm font-semibold text-zinc-950 dark:text-white">
+                  {tr(
+                    "Global Bağlan / Kes Kısayolunu Etkinleştir",
+                    "Enable Global Connect / Disconnect Hotkey"
+                  )}
+                </h4>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                  {tr(
+                    "peepDPI sistem tepsisindeyken veya başka bir uygulama açıkken tek tuş kombinasyonuyla bağlantıyı açıp kapatır.",
+                    "Toggle connectivity from any window or while minimized to the system tray."
+                  )}
+                </p>
+              </div>
+              <ToggleSwitch
+                checked={settings.hotkeyEnabled}
+                onChange={(hotkeyEnabled) =>
+                  onUpdateSettings({ ...settings, hotkeyEnabled })
+                }
+              />
+            </div>
+
+            <div className="p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <span className="text-xs text-zinc-500 dark:text-zinc-400">
+                    {tr("Kayıtlı Kısayol:", "Assigned Shortcut:")}
+                  </span>
+                  <kbd className="font-mono text-xs font-bold px-3 py-1.5 rounded-xl bg-zinc-100 dark:bg-black border border-zinc-300 dark:border-zinc-700 text-zinc-950 dark:text-white">
+                    {recordingHotkey
+                      ? tr(
+                          "Tuş kombinasyonuna basın... (ESC: İptal)",
+                          "Press key combination... (ESC to cancel)"
+                        )
+                      : settings.hotkeyShortcut || "Ctrl+Alt+P"}
+                  </kbd>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setRecordingHotkey((v) => !v)}
+                  className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
+                    recordingHotkey
+                      ? "bg-zinc-950 text-white dark:bg-white dark:text-black"
+                      : "bg-zinc-100 hover:bg-zinc-200 dark:bg-zinc-900 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-950 dark:text-white"
+                  }`}
+                >
+                  {recordingHotkey
+                    ? tr("Dinleniyor...", "Listening...")
+                    : tr("Kısayolu Değiştir", "Change Shortcut")}
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[11px] text-zinc-500">
+                  {tr("Hızlı seçim:", "Quick presets:")}
+                </span>
+                {HOTKEY_PRESETS.map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => {
+                      setRecordingHotkey(false);
+                      onUpdateSettings({
+                        ...settings,
+                        hotkeyEnabled: true,
+                        hotkeyShortcut: preset,
+                      });
+                    }}
+                    className={`font-mono text-[11px] px-2.5 py-1 rounded-lg border transition-colors cursor-pointer ${
+                      settings.hotkeyShortcut === preset &&
+                      settings.hotkeyEnabled
+                        ? "bg-zinc-950 text-white border-zinc-950 dark:bg-white dark:text-black dark:border-white"
+                        : "bg-zinc-50 dark:bg-black border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-white"
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+
+              {settings.hotkeyEnabled && status?.hotkeyError && (
+                <p className="text-[11px] font-medium text-zinc-900 dark:text-zinc-200 bg-zinc-100 dark:bg-zinc-900 border border-zinc-300 dark:border-zinc-700 rounded-xl px-3 py-2">
+                  {status.hotkeyError}
+                </p>
+              )}
+            </div>
+          </section>
+
+          {/* Desktop Notifications Card */}
+          <section className="rounded-2xl bg-white dark:bg-[#0f0f11] border border-zinc-200 dark:border-zinc-800 divide-y divide-zinc-200 dark:divide-zinc-800">
+            <div className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Bell className="w-3.5 h-3.5 text-zinc-700 dark:text-zinc-300" />
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500">
+                  {tr(
+                    "İsteğe Bağlı Masaüstü Bildirimleri (Windows)",
+                    "Optional Desktop Notifications (Windows)"
+                  )}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={handleTestNotification}
+                disabled={notifTestBusy || !settings.notificationsEnabled}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-100 hover:bg-zinc-200 dark:bg-zinc-900 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-800 dark:text-zinc-200 text-[11px] font-medium cursor-pointer disabled:opacity-40"
+              >
+                {notifTestBusy ? (
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                ) : (
+                  <Bell className="w-3 h-3" />
+                )}
+                {tr("Test Bildirimi Gönder", "Send Test Notification")}
+              </button>
+            </div>
+
+            <div className="p-5 flex items-center justify-between gap-4">
+              <div>
+                <h4 className="text-sm font-semibold text-zinc-950 dark:text-white">
+                  {tr("Windows Masaüstü Bildirimleri", "Windows Desktop Notifications")}
+                </h4>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                  {tr(
+                    "Watchdog toparlama, bağlantı kopması/kısayol geçişi ve yeni sürüm uyarılarını Windows bildirim merkezinde gösterir.",
+                    "Displays Watchdog recovery, connection/hotkey toggle, and update notifications in Windows Action Center."
+                  )}
+                </p>
+              </div>
+              <ToggleSwitch
+                checked={settings.notificationsEnabled}
+                onChange={(notificationsEnabled) =>
+                  onUpdateSettings({ ...settings, notificationsEnabled })
+                }
+              />
+            </div>
+
+            {settings.notificationsEnabled && (
+              <div className="p-5 space-y-3 bg-zinc-50/50 dark:bg-black/30">
+                <label className="flex items-center justify-between gap-3 cursor-pointer">
+                  <div>
+                    <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                      {tr(
+                        "Watchdog & Ağ Toparlama Bildirimleri",
+                        "Watchdog & Network Recovery Notifications"
+                      )}
+                    </div>
+                    <div className="text-[11px] text-zinc-500">
+                      {tr(
+                        "Motor otomatik yeniden başlatıldığında, uyku sonrası tazeleme yapıldığında veya deneme limiti dolduğunda bildirir.",
+                        "Notifies when the engine is auto-restarted or refreshed after sleep/network changes."
+                      )}
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    checked={settings.notifyOnWatchdog}
+                    onChange={(notifyOnWatchdog) =>
+                      onUpdateSettings({ ...settings, notifyOnWatchdog })
+                    }
+                  />
+                </label>
+
+                <label className="flex items-center justify-between gap-3 cursor-pointer pt-2 border-t border-zinc-200/70 dark:border-zinc-800/80">
+                  <div>
+                    <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                      {tr(
+                        "Bağlantı Kopması & Global Kısayol Bildirimleri",
+                        "Disconnect & Global Hotkey Notifications"
+                      )}
+                    </div>
+                    <div className="text-[11px] text-zinc-500">
+                      {tr(
+                        "Motor beklenmedik kapanırsa veya global kısayolla bağlanıp/kesildiğinde bildirir.",
+                        "Notifies on unexpected disconnects or background global hotkey toggles."
+                      )}
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    checked={settings.notifyOnDisconnect}
+                    onChange={(notifyOnDisconnect) =>
+                      onUpdateSettings({ ...settings, notifyOnDisconnect })
+                    }
+                  />
+                </label>
+
+                {!status?.isStoreBuild && (
+                  <label className="flex items-center justify-between gap-3 cursor-pointer pt-2 border-t border-zinc-200/70 dark:border-zinc-800/80">
+                    <div>
+                      <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                        {tr("Yeni Güncelleme Bildirimleri", "New Release Notifications")}
+                      </div>
+                      <div className="text-[11px] text-zinc-500">
+                        {tr(
+                          "GitHub Releases üzerinde yeni bir peepDPI sürümü bulunduğunda bildirir.",
+                          "Notifies when a newer peepDPI release is published on GitHub Releases."
+                        )}
+                      </div>
+                    </div>
+                    <ToggleSwitch
+                      checked={settings.notifyOnUpdate}
+                      onChange={(notifyOnUpdate) =>
+                        onUpdateSettings({ ...settings, notifyOnUpdate })
+                      }
+                    />
+                  </label>
+                )}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* TAB 3: General, Backup & Factory Reset */}
+      {subTab === "general" && (
+        <div className="space-y-4">
+          <section className="rounded-2xl bg-white dark:bg-[#0f0f11] border border-zinc-200 dark:border-zinc-800 divide-y divide-zinc-200 dark:divide-zinc-800">
+            <div className="px-5 py-3.5">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500">
+                {tr("Çalışma Modu, Test & Sistem Yolu", "Run Mode, Probe Target & Core Path")}
+              </h3>
+            </div>
+
+            <div className="p-5 flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <h4 className="text-sm font-semibold text-zinc-950 dark:text-white">
+                  {tr("Varsayılan Çalışma Modu", "Default Run Mode")}
+                </h4>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                  {tr(
+                    "Kontrol Paneli açıldığında seçili olacak çalışma yöntemi.",
+                    "Preferred execution mode selected by default on the Dashboard."
+                  )}
+                </p>
+              </div>
+              <div className="inline-flex p-1 rounded-xl bg-zinc-100 dark:bg-black border border-zinc-200 dark:border-zinc-800">
+                <button
+                  onClick={() =>
+                    onUpdateSettings({ ...settings, runMode: "instant" })
+                  }
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-all cursor-pointer ${
+                    settings.runMode === "instant"
+                      ? "bg-zinc-950 text-white dark:bg-white dark:text-black"
+                      : "text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-white"
+                  }`}
+                >
+                  <Zap className="w-3.5 h-3.5" />
+                  {tr("Anlık Mod", "Instant Mode")}
+                </button>
+                <button
+                  onClick={() =>
+                    onUpdateSettings({ ...settings, runMode: "service" })
+                  }
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-all cursor-pointer ${
+                    settings.runMode === "service"
+                      ? "bg-zinc-950 text-white dark:bg-white dark:text-black"
+                      : "text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-white"
+                  }`}
+                >
+                  <Server className="w-3.5 h-3.5" />
+                  {tr("Windows Servisi", "Windows Service")}
+                </button>
+              </div>
+            </div>
+
+            <div className="p-5 space-y-2.5">
+              <div>
+                <h4 className="text-sm font-semibold text-zinc-950 dark:text-white">
+                  {tr("Varsayılan Bağlantı Test Hedefi", "Default Connectivity Probe URL")}
+                </h4>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                  {tr(
+                    "Hızlı erişim kontrolü ve Otomatik Profil Testi için başlangıç URL adresi.",
+                    "Default URL used for Quick Probe and Smart Auto Benchmark."
+                  )}
+                </p>
+              </div>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={testUrlDraft}
+                  onChange={(e) => setTestUrlDraft(e.target.value)}
+                  placeholder="https://discord.com"
+                  className="flex-1 bg-zinc-50 dark:bg-black border border-zinc-200 dark:border-zinc-800 rounded-xl px-3.5 py-2 text-xs font-mono text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-zinc-900 dark:focus:border-white"
+                />
+                <button
+                  onClick={handleSaveTestUrl}
+                  className="px-4 py-2 rounded-xl bg-zinc-950 hover:bg-zinc-800 text-white dark:bg-white dark:hover:bg-zinc-200 dark:text-black text-xs font-semibold transition-colors cursor-pointer shrink-0"
+                >
+                  {savedUrl ? tr("Kaydedildi", "Saved") : tr("Kaydet", "Save")}
+                </button>
+              </div>
+            </div>
+
+            <div className="p-5 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h4 className="text-sm font-semibold text-zinc-950 dark:text-white">
+                  {tr("İlk Kurulum Sihirbazı", "First-Run Setup Wizard")}
+                </h4>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                  {tr(
+                    "3 adımlı rehberle İSS'nize en uygun profili yeniden test edip başlangıç ve DoH tercihlerinizi yapılandırabilirsiniz.",
+                    "Re-open the 3-step setup wizard to benchmark profiles and configure startup & DoH options."
+                  )}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={onOpenOnboarding}
+                className="px-3.5 py-2 rounded-xl bg-zinc-100 hover:bg-zinc-200 dark:bg-zinc-900 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-950 dark:text-white text-xs font-semibold transition-colors cursor-pointer shrink-0"
+              >
+                {tr("Sihirbazı Aç", "Open Wizard")}
+              </button>
+            </div>
+
+            {status?.binaryDir && (
+              <div className="p-5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="min-w-0">
+                  <span className="text-zinc-500 dark:text-zinc-400">
+                    {tr("Çekirdek Klasörü:", "Engine Directory:")}{" "}
+                  </span>
+                  <span className="font-mono text-zinc-800 dark:text-zinc-200 break-all">
+                    {status.binaryDir}
+                  </span>
+                </div>
+                <button
+                  onClick={handleCopyBinaryDir}
+                  className="inline-flex items-center gap-1 text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-white cursor-pointer shrink-0"
+                >
+                  {copiedPath ? (
+                    <>
+                      <Check className="w-3.5 h-3.5" /> {tr("Kopyalandı", "Copied")}
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" /> {tr("Yolu Kopyala", "Copy Path")}
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+          </section>
+
+          {/* Backup, Restore & Factory Reset Card */}
+          <section className="rounded-2xl bg-white dark:bg-[#0f0f11] border border-zinc-200 dark:border-zinc-800 divide-y divide-zinc-200 dark:divide-zinc-800">
+            <div className="px-5 py-3.5">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500">
+                {tr("Yedekleme & Fabrika Ayarlarına Sıfırlama", "Backup & Factory Reset")}
+              </h3>
+            </div>
+
+            <div className="p-5 flex flex-wrap items-center justify-between gap-4">
+              <div className="max-w-lg">
+                <h4 className="text-sm font-semibold text-zinc-950 dark:text-white">
+                  {tr("Ayarları Yedekle / Geri Yükle (JSON)", "Backup / Restore Settings (JSON)")}
+                </h4>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                  {tr(
+                    "Seçili profil, özel profiller, Blacklist alan adları, kısayol ve tüm tercihlerinizi JSON dosyası olarak dışa aktarın veya format sonrası tek tıkla geri yükleyin.",
+                    "Export your selected profile, custom profiles, Blacklist domains, hotkey, and all preferences as a validated JSON file."
+                  )}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <input
+                  ref={importInputRef}
+                  type="file"
+                  accept=".json,application/json"
+                  onChange={handleImportFileChange}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={handleExport}
+                  disabled={backupBusy}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-950 hover:bg-zinc-800 text-white dark:bg-white dark:hover:bg-zinc-200 dark:text-black text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  {backupBusy ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <FileDown className="w-3.5 h-3.5" />
+                  )}
+                  {tr("Dışa Aktar (.json)", "Export (.json)")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => importInputRef.current?.click()}
+                  disabled={backupBusy}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-100 hover:bg-zinc-200 dark:bg-zinc-900 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-950 dark:text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <FileUp className="w-3.5 h-3.5" />
+                  {tr("Yedekten Geri Yükle", "Import Backup")}
+                </button>
+              </div>
+            </div>
+
+            <div className="p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div className="max-w-lg">
+                  <h4 className="text-sm font-semibold text-zinc-950 dark:text-white">
+                    {tr("Fabrika Ayarlarına Sıfırla", "Reset to Factory Defaults")}
+                  </h4>
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                    {tr(
+                      "Tüm ayarları, özel profilleri, Blacklist kurallarını ve pencere konumunu ilk kurulum varsayılanlarına döndürür.",
+                      "Resets all settings, custom profiles, Blacklist rules, and saved window coordinates to defaults."
+                    )}
+                  </p>
+                </div>
+                {!confirmReset && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmReset(true)}
+                    disabled={resetBusy}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-100 hover:bg-zinc-200 dark:bg-zinc-900 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-950 dark:text-white text-xs font-semibold transition-colors cursor-pointer shrink-0 disabled:opacity-50"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    {tr("Ayarları Sıfırla", "Reset Settings")}
+                  </button>
+                )}
+              </div>
+
+              {confirmReset && (
+                <div className="rounded-xl bg-zinc-100 dark:bg-black border border-zinc-300 dark:border-zinc-700 p-3.5 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-start gap-2 text-xs text-zinc-800 dark:text-zinc-200">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>
+                      {tr(
+                        "Özel profiller ve Blacklist dahil tüm yerel peepDPI ayarlarınız varsayılana sıfırlanacak. Devam edilsin mi?",
+                        "All local peepDPI settings including custom profiles and Blacklist will be reset to defaults. Continue?"
+                      )}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmReset(false)}
+                      disabled={resetBusy}
+                      className="px-3 py-1.5 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:text-zinc-950 dark:hover:text-white cursor-pointer"
+                    >
+                      {tr("Vazgeç", "Cancel")}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleConfirmReset}
+                      disabled={resetBusy}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-950 hover:bg-zinc-800 text-white dark:bg-white dark:hover:bg-zinc-200 dark:text-black text-xs font-semibold cursor-pointer disabled:opacity-50"
+                    >
+                      {resetBusy && <Loader2 className="w-3 h-3 animate-spin" />}
+                      {tr("Evet, Sıfırla", "Yes, Reset")}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* TAB 4: Updates & About */}
+      {subTab === "updates" && (
+        <div className="space-y-4">
+          {status?.isStoreBuild ? (
+            <section className="rounded-2xl bg-white dark:bg-[#0f0f11] border border-zinc-200 dark:border-zinc-800 p-5 flex items-start gap-3 text-xs text-zinc-600 dark:text-zinc-400">
+              <RefreshCw className="w-4 h-4 text-zinc-900 dark:text-white shrink-0 mt-0.5" />
+              <div>
+                <div className="text-sm font-semibold text-zinc-950 dark:text-white">
+                  {tr("Microsoft Store Sürümü", "Microsoft Store Edition")}
+                </div>
+                <p className="mt-0.5 leading-relaxed">
+                  {tr(
+                    "Güncellemeler doğrudan Microsoft Store üzerinden otomatik olarak yönetilir; tüm profil, Blacklist ve uygulama ayarlarınız her güncellemede korunur.",
+                    "Updates are delivered automatically through the Microsoft Store; all profiles, Blacklist rules, and settings are preserved."
+                  )}
+                </p>
+              </div>
+            </section>
+          ) : (
+            <section className="rounded-2xl bg-white dark:bg-[#0f0f11] border border-zinc-200 dark:border-zinc-800 divide-y divide-zinc-200 dark:divide-zinc-800">
+              <div className="p-5 flex items-center justify-between gap-4">
+                <div>
+                  <h4 className="text-sm font-semibold text-zinc-950 dark:text-white">
+                    {tr(
+                      "Açılışta Otomatik Güncelleme Kontrolü",
+                      "Auto-Check for Updates on Launch"
+                    )}
+                  </h4>
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                    {tr(
+                      "peepDPI açıldığında GitHub Releases üzerinden yeni sürüm olup olmadığını arka planda denetler.",
+                      "Checks GitHub Releases in the background on startup for newer versions."
+                    )}
+                  </p>
+                </div>
+                <ToggleSwitch
+                  checked={settings.autoCheckUpdates}
+                  onChange={(autoCheckUpdates) =>
+                    onUpdateSettings({ ...settings, autoCheckUpdates })
+                  }
+                />
+              </div>
+
+              <div className="px-5 py-3.5 bg-zinc-50/70 dark:bg-black/50 flex items-start gap-2.5 text-xs text-zinc-600 dark:text-zinc-400 rounded-b-2xl">
+                <RefreshCw className="w-4 h-4 text-zinc-900 dark:text-white shrink-0 mt-0.5" />
+                <span>
+                  <strong className="text-zinc-950 dark:text-white">
+                    {tr("Otomatik Güncelleme:", "Automatic Updates:")}
+                  </strong>{" "}
+                  {tr(
+                    "Yeni sürüm kurulduğunda tüm profil ve ayarlarınız korunarak sessizce güncellenir ve uygulama otomatik olarak yeniden başlatılır.",
+                    "New versions verify SHA-256 checksums, preserve all your settings and profiles, and restart automatically."
+                  )}
+                </span>
+              </div>
+            </section>
+          )}
+
+          {/* About & Live Update Action Card */}
+          <section className="rounded-2xl bg-white dark:bg-[#0f0f11] border border-zinc-200 dark:border-zinc-800 p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-center gap-3.5">
+                <div className="w-12 h-12 rounded-2xl overflow-hidden border border-zinc-200 dark:border-zinc-700 bg-black shrink-0">
+                  <img
+                    src={peepLogo}
+                    alt="peepDPI"
+                    className="w-full h-full object-cover"
+                    draggable={false}
+                  />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-base font-bold text-zinc-950 dark:text-white">
+                      {status?.edition === "global"
+                        ? "peepDPI Global"
+                        : "peepDPI"}
+                    </h3>
+                    <span className="text-[11px] font-mono px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300">
+                      v{APP_VERSION}
+                    </span>
+                  </div>
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                    {tr(
+                      "© 2026 Emir Can (peepDPI) · Tüm Hakları Saklıdır · SHA-256 Doğrulamalı Güncelleyici",
+                      "© 2026 Emir Can (peepDPI) · All Rights Reserved · SHA-256 Verified Updater"
+                    )}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {!status?.isStoreBuild && (
+                  <button
+                    onClick={onCheckUpdates}
+                    disabled={checkingUpdate || downloadingUpdate}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-950 hover:bg-zinc-800 text-white dark:bg-white dark:hover:bg-zinc-200 dark:text-black text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {checkingUpdate ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5" />
+                    )}
+                    {tr("Güncelleme Denetle", "Check for Updates")}
+                  </button>
+                )}
+                <button
+                  onClick={() => onNavigate("changelog")}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-zinc-100 hover:bg-zinc-200 dark:bg-zinc-900 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-white text-xs font-medium transition-colors cursor-pointer"
+                >
+                  <History className="w-3.5 h-3.5" />
+                  {tr("Sürüm Notları", "Release Notes")}
+                </button>
+                <button
+                  onClick={() => onOpenExternal(GITHUB_REPO_URL)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-zinc-100 hover:bg-zinc-200 dark:bg-zinc-900 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-white text-xs font-medium transition-colors cursor-pointer"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  GitHub
+                </button>
+                {status && !status.isAdmin && (
+                  <button
+                    onClick={onRelaunchAdmin}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-zinc-950 hover:bg-zinc-800 text-white dark:bg-white dark:hover:bg-zinc-200 dark:text-black text-xs font-semibold transition-colors cursor-pointer"
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    {tr("Yönetici Başlat", "Run as Admin")}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {!status?.isStoreBuild && updateCheck?.updateAvailable && (
+              <div className="rounded-xl bg-zinc-950 text-white dark:bg-white dark:text-black p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold">
+                    <span>
+                      {tr("Yeni sürüm hazır:", "New version ready:")}{" "}
+                      {updateCheck.latestVersion}
+                    </span>
+                    {updateCheck.checksumUrl && (
+                      <span className="inline-flex items-center gap-1 text-[10px] font-medium px-1.5 py-0.5 rounded bg-white/15 dark:bg-black/15">
+                        <ShieldCheck className="w-3 h-3" /> SHA-256
+                      </span>
+                    )}
+                  </div>
+                  {updateCheck.downloadUrl && updateCheck.assetName ? (
+                    <button
+                      onClick={() =>
+                        onInstallUpdate(
+                          updateCheck.downloadUrl!,
+                          updateCheck.assetName!,
+                          updateCheck.checksumUrl
+                        )
+                      }
+                      disabled={downloadingUpdate}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white hover:bg-zinc-200 text-black dark:bg-black dark:hover:bg-zinc-800 dark:text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      {downloadingUpdate
+                        ? tr("Güncelleniyor...", "Updating...")
+                        : tr("Güncelle ve Yeniden Başlat", "Update & Restart")}
+                    </button>
+                  ) : (
+                    <button
+                      onClick={() => onOpenExternal(updateCheck.htmlUrl)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white hover:bg-zinc-200 text-black dark:bg-black dark:hover:bg-zinc-800 dark:text-white text-xs font-semibold cursor-pointer"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      {tr("GitHub'da Aç", "Open on GitHub")}
+                    </button>
+                  )}
+                </div>
+                {downloadingUpdate && downloadProgress && (
+                  <div className="space-y-1">
+                    <div className="text-[10px] font-mono opacity-80">
+                      {downloadProgress.status}
+                    </div>
+                    <div className="h-1.5 rounded-full bg-white/20 dark:bg-black/20 overflow-hidden">
+                      <div
+                        className="h-full bg-white dark:bg-black transition-all duration-150"
+                        style={{
+                          width: `${Math.min(100, Math.max(4, downloadProgress.percent))}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+    </div>
+  );
+}

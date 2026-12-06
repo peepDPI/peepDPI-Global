@@ -99,9 +99,6 @@
 ### Option 2 — Portable Package
 Download **`peepDPI-Global_1.0.8_x64_portable.zip`**, extract to any folder, and run `peepdpi.exe` as Administrator.
 
-### Option 3 — WinGet Manifests
-Official Windows Package Manager manifests are located under `winget/manifests/p/peepDPI/peepDPI-Global/`.
-
 ### Verify Integrity (SHA-256)
 ```powershell
 Get-FileHash .\peepDPI-Global_1.0.8_x64-setup.exe -Algorithm SHA256

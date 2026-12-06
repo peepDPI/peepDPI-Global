@@ -58,12 +58,15 @@
 
 ## Key Features
 
+- **Wi-Fi / Per-Network Profile Rules, Process Watcher & Smart Failover (`v1.0.8`)** — Automatically switches profiles or stops protection by Wi-Fi SSID / Ethernet name (`*` wildcards), auto-starts on apps like `discord.exe` / `robloxplayerbeta.exe` while pausing or switching to Blacklist-only for anti-cheat/games (`vgc.exe`, `VALORANT`, `faceitclient.exe`) via zero-overhead Win32 APIs, and fails over automatically to the next working backup profile if ISP filtering changes.
+- **1-Click "Discord Update Failed" Diagnostic & Repair (`v1.0.8`)** — Concurrently probes `discord.com`, `updates.discord.com`, `gateway.discord.gg`, and `cdn.discordapp.com`, flushes DNS, clears duplicate processes, and activates a verified profile automatically.
+- **Compact Mini-Widget Mode (`v1.0.8`)** — One-click `360×192` Always-on-Top monochrome floating widget with quick connect, live uptime, and profile switching.
 - **7 Universal Global DPI Profiles + Custom Profile Builder** — Tuned for ISPs worldwide (`-9`, `-9 System DNS / DoH`, `-5 Balanced`, `-e 2 --native-frag` SNI split, `-9 --wrong-checksum`, `-5 --set-ttl 5`, `-1 Safe Minimal`), plus a validated custom CLI argument builder.
 - **DNS Speed Benchmark (`v1.0.7`)** — Concurrently probes Cloudflare (`1.1.1.1`), Google (`8.8.8.8`), AdGuard (`94.140.14.14`), Quad9 (`9.9.9.9`), and Yandex (`77.88.8.8:1253` & `:53`) over UDP and applies the lowest-latency server to **Windows 11 DoH**, **Adapter DNS**, or **Built-in DNS** in one click.
 - **On-Demand ISP Detection & Smart Advisor (`v1.0.7`)** — Strictly user-triggered (zero background telemetry) ASN/ISP detector that recommends the best starting profile for your network without logging your IP address.
 - **Full English & Turkish Localization (`v1.0.7`)** — Defaults to English with instant switching (`EN / TR / System`) from the titlebar globe button or **Settings → Appearance & Language**.
 - **Windows 11 Native Encrypted DNS (DoH)** — One-click native DoH encryption for Cloudflare, Google, AdGuard, and Quad9 on any active Wi-Fi or Ethernet adapter, plus instant DHCP reset and DNS cache flush.
-- **Domain Blacklist (`--blacklist`)** — Apply DPI bypass strictly to domains you choose (ready-made Discord, Roblox, Pastebin, Media packs + custom domains) so banking and local websites stay untouched.
+- **Domain Blacklist (`--blacklist`), `.txt` Import/Export & Remote HTTPS Sync (`v1.0.8`)** — Apply DPI bypass strictly to domains you choose (ready-made Discord, Roblox, Pastebin, Media packs + custom domains, `.txt` import/export, and public HTTPS URL sync) so banking and local websites stay untouched.
 - **Multi-Target Concurrent Profile Benchmark** — Benchmarks built-in and custom profiles across multiple HTTPS targets simultaneously to rank the fastest, most reliable configuration.
 - **Instant Mode + Dynamic Tray + Windows Service** — Runs silently in the system tray with a live monochrome badge, or installs as a persistent Windows Service. Includes **Watchdog** auto-restart and **Sleep/Network Switch Auto-Recovery**.
 - **Global Hotkey (`Ctrl+Alt+P`) & Optional Windows Toasts** — Connect/disconnect from any app in the background; optional granular Windows notifications.
@@ -89,19 +92,19 @@
 ## Installation
 
 ### Option 1 — Windows Installer (Recommended)
-1. Download **`peepDPI-Global_1.0.7_x64-setup.exe`** from [GitHub Releases](https://github.com/peepDPI/peepDPI-Global/releases/latest).
+1. Download **`peepDPI-Global_1.0.8_x64-setup.exe`** from [GitHub Releases](https://github.com/peepDPI/peepDPI-Global/releases/latest).
 2. Run the setup wizard and launch **peepDPI Global** (approve the UAC Administrator prompt required by the WinDivert driver).
 3. Follow the 3-step First-Run Setup Wizard or click **Connect**.
 
 ### Option 2 — Portable Package
-Download **`peepDPI-Global_1.0.7_x64_portable.zip`**, extract to any folder, and run `peepdpi.exe` as Administrator.
+Download **`peepDPI-Global_1.0.8_x64_portable.zip`**, extract to any folder, and run `peepdpi.exe` as Administrator.
 
 ### Option 3 — WinGet Manifests
 Official Windows Package Manager manifests are located under `winget/manifests/p/peepDPI/peepDPI-Global/`.
 
 ### Verify Integrity (SHA-256)
 ```powershell
-Get-FileHash .\peepDPI-Global_1.0.7_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\peepDPI-Global_1.0.8_x64-setup.exe -Algorithm SHA256
 ```
 Compare the output against the `SHA256SUMS.txt` file attached to the release.
 

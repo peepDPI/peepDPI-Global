@@ -51,7 +51,7 @@ We aim to acknowledge reports within **72 hours**.
 Verify any downloaded setup or portable archive against the official `SHA256SUMS.txt` attached to each GitHub Release:
 
 ```powershell
-Get-FileHash .\peepDPI-Global_1.0.7_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\peepDPI-Global_1.0.8_x64-setup.exe -Algorithm SHA256
 ```
 
 Download peepDPI Global **only** from [GitHub Releases](https://github.com/peepDPI/peepDPI-Global/releases) or [peepdpi.com](https://peepdpi.com).

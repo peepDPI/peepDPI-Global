@@ -58,6 +58,8 @@
 
 ## Key Features
 
+- **Native Single-Instance Lock, Rich Tray & Live Health Sparkline (`v1.0.9`)** — Relaunching while minimized to the tray wakes the existing window instead of stacking duplicate tray icons, with clean tray removal on exit, tray left-click toggle, Mini-Widget/Quick Probe tray actions, 3-way close behavior (`Tray / Always Ask / Exit`), and a live monochrome latency sparkline + daily uptime counter on the Dashboard.
+- **Discord Voice (RTC) Diagnostics & Browser QUIC (HTTP/3) Policy Optimizer (`v1.0.9`)** — 4-point Voice/RTC check (Voice Gateway, Media, EU Voice DNS, real RFC 5389 UDP STUN) plus 1-click reversible `QuicAllowed = 0` policy management for Chrome, Edge, Brave, Opera, and Vivaldi.
 - **Wi-Fi / Per-Network Profile Rules, Process Watcher & Smart Failover (`v1.0.8`)** — Automatically switches profiles or stops protection by Wi-Fi SSID / Ethernet name (`*` wildcards), auto-starts on apps like `discord.exe` / `robloxplayerbeta.exe` while pausing or switching to Blacklist-only for anti-cheat/games (`vgc.exe`, `VALORANT`, `faceitclient.exe`) via zero-overhead Win32 APIs, and fails over automatically to the next working backup profile if ISP filtering changes.
 - **1-Click "Discord Update Failed" Diagnostic & Repair (`v1.0.8`)** — Concurrently probes `discord.com`, `updates.discord.com`, `gateway.discord.gg`, and `cdn.discordapp.com`, flushes DNS, clears duplicate processes, and activates a verified profile automatically.
 - **Compact Mini-Widget Mode (`v1.0.8`)** — One-click `360×192` Always-on-Top monochrome floating widget with quick connect, live uptime, and profile switching.
@@ -92,16 +94,16 @@
 ## Installation
 
 ### Option 1 — Windows Installer (Recommended)
-1. Download **`peepDPI-Global_1.0.8_x64-setup.exe`** from [GitHub Releases](https://github.com/peepDPI/peepDPI-Global/releases/latest).
+1. Download **`peepDPI-Global_1.0.9_x64-setup.exe`** from [GitHub Releases](https://github.com/peepDPI/peepDPI-Global/releases/latest).
 2. Run the setup wizard and launch **peepDPI Global** (approve the UAC Administrator prompt required by the WinDivert driver).
 3. Follow the 3-step First-Run Setup Wizard or click **Connect**.
 
 ### Option 2 — Portable Package
-Download **`peepDPI-Global_1.0.8_x64_portable.zip`**, extract to any folder, and run `peepdpi.exe` as Administrator.
+Download **`peepDPI-Global_1.0.9_x64_portable.zip`**, extract to any folder, and run `peepdpi.exe` as Administrator.
 
 ### Verify Integrity (SHA-256)
 ```powershell
-Get-FileHash .\peepDPI-Global_1.0.8_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\peepDPI-Global_1.0.9_x64-setup.exe -Algorithm SHA256
 ```
 Compare the output against the `SHA256SUMS.txt` file attached to the release.
 

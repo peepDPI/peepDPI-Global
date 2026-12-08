@@ -1,6 +1,6 @@
 [package]
 name = "peepdpi"
-version = "1.0.8"
+version = "1.0.9"
 description = "peepDPI Global — Minimalist Monochrome Windows DPI Bypass & Encrypted DNS (DoH) Utility"
 authors = ["Emir Can (1emircanturan)"]
 edition = "2021"

@@ -94,7 +94,7 @@ jobs:
                     '',
                     '- To submit a bug report, open **peepDPI Global → Report Bug**.',
                     '- For security vulnerabilities, please use [Private Vulnerability Reporting](https://github.com/peepDPI/peepDPI-Global/security/advisories/new).',
-                    '- For setup help and troubleshooting, see [Common Questions](https://github.com/peepDPI/peepDPI-Global#common-questions).',
+                    '- For setup help and troubleshooting, see the [peepDPI Global Help (Wiki)](https://github.com/peepDPI/peepDPI-Global/wiki).',
                   ].join('\n'),
                 });
 

@@ -141,6 +141,8 @@ Open **Diagnostics** and use **Emergency Network Recovery**. It undoes everythin
 **The update says it can't be verified.**
 The update was cancelled for your safety and nothing was installed. Download the latest version manually from the [Releases page](https://github.com/peepDPI/peepDPI-Global/releases/latest).
 
+For step-by-step guides, see the **[peepDPI Global Help (Wiki)](https://github.com/peepDPI/peepDPI-Global/wiki)**.
+
 ---
 
 ## Reporting a Problem

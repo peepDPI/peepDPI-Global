@@ -1,8 +1,35 @@
 peepDPI Global — SOURCE-AVAILABLE / ALL RIGHTS RESERVED LICENSE
+peepDPI Global — KAYNAK ERİŞİLEBİLİR / TÜM HAKLARI SAKLIDIR LİSANSI
 
 Copyright (c) 2026 Emir Can (peepDPI / 1emircanturan)
 Repository: https://github.com/peepDPI/peepDPI-Global
-All Rights Reserved.
+All Rights Reserved. / Tüm Hakları Saklıdır.
+
+================================================================================
+IN SHORT / KISACA
+(This summary is for convenience only and is not part of the license terms.
+ The full terms below apply. / Bu özet yalnızca kolaylık içindir ve lisans
+ koşullarının parçası değildir; geçerli olan aşağıdaki tam metindir.)
+================================================================================
+
+  YOU MAY / YAPABİLİRSİNİZ
+  + Use the official downloads for free, for personal non-commercial use.
+    Resmi indirme dosyalarını kişisel ve ticari olmayan amaçla ücretsiz kullanmak.
+  + Read the source code to check what the app does.
+    Uygulamanın ne yaptığını görmek için kaynak kodu incelemek.
+
+  YOU MAY NOT, WITHOUT WRITTEN PERMISSION / YAZILI İZİN OLMADAN YAPAMAZSINIZ
+  - Copy, re-upload or share the app or its code elsewhere.
+    Uygulamayı veya kodunu kopyalamak, başka yerlere yüklemek ya da paylaşmak.
+  - Modify it, rebrand it or publish your own version.
+    Değiştirmek, yeniden markalamak veya kendi sürümünüzü yayımlamak.
+  - Use it for anything commercial.
+    Herhangi bir ticari amaçla kullanmak.
+
+  Bundled open-source parts (GoodbyeDPI, WinDivert, uthash, getline) keep their
+  own licenses. / Pakete dahil açık kaynak bileşenler kendi lisanslarına tabidir.
+
+  Contact for permission / İzin için iletişim: info@peepdpi.com
 
 ================================================================================
 ENGLISH — LICENSE TERMS
@@ -63,3 +90,64 @@ FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT. IN NO EVENT SHALL THE COPYRIGHT
 HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY ARISING FROM THE
 USE OF THE SOFTWARE. ALL LEGAL RESPONSIBILITY ARISING FROM USING THIS SOFTWARE
 RESTS SOLELY WITH THE END USER.
+
+================================================================================
+TÜRKÇE — LİSANS KOŞULLARI
+================================================================================
+
+1. KAPSAM
+Bu lisans; Emir Can (1emircanturan) tarafından geliştirilen peepDPI Global yazılımının
+Rust/Tauri arka ucunu, React/TypeScript arayüzünü, tasarımını, belgelerini,
+derleme yapılandırmalarını, "peepDPI" adını, logosunu ("peeplogo"), simgelerini
+ve resmi derlenmiş sürümlerini (birlikte "Yazılım") kapsar.
+
+Bu lisans, paketle birlikte gelen üçüncü parti açık kaynak bileşenlerin
+(GoodbyeDPI, WinDivert, uthash, getline vb.) kendi orijinal lisanslarından
+doğan haklarını kısıtlamaz veya değiştirmez. Üçüncü parti lisansları için
+THIRD_PARTY_LICENSES.md dosyasına ve src-tauri/resources/licenses/ klasörüne
+bakınız.
+
+2. KAYNAK ERİŞİLEBİLİR (YALNIZCA OKUNABİLİR) ERİŞİM
+Yazılımın kaynak kodları yalnızca şeffaflık, kişisel inceleme ve güvenlik
+denetimi amacıyla herkese açık olarak paylaşılmaktadır. Kaynak kodların GitHub
+üzerinde görünür olması, aşağıda 3. maddede açıkça belirtilenler dışında
+herhangi bir açık kaynak lisansı, telif devri veya kullanım hakkı vermez.
+
+3. İZİN VERİLEN KULLANIM
+Bu lisans şartlarına tam olarak uymanız koşuluyla YALNIZCA şu işlemler için
+sınırlı, geri alınabilir, münhasır olmayan ve devredilemez izin verilir:
+  (a) Şeffaflık ve güvenlik denetimi amacıyla resmi depodaki kaynak kodları
+      okumak ve incelemek;
+  (b) Yalnızca https://github.com/peepDPI/peepDPI-Global/releases adresinden
+      indirilen resmi ve değiştirilmemiş sürümleri yalnızca kişisel ve ticari
+      olmayan kullanım amacıyla çalıştırmak.
+
+4. KESİNLİKLE YASAK OLAN KULLANIMLAR
+Telif Hakkı Sahibinin önceden alınmış açık YAZILI izni olmadan aşağıdaki
+işlemlerin tamamı KESİNLİKLE YASAKTIR:
+  (a) KOPYALAMA: Yazılımın kaynak kodunun, arayüz tasarımının, logosunun veya
+      varlıklarının herhangi bir bölümünü kopyalamak veya başka projelere
+      aktarmak;
+  (b) DAĞITIM VE YENİDEN YAYIMLAMA: Yazılımı (kaynak kod veya derlenmiş dosya
+      olarak) herhangi bir web sitesinde, depoda, dosya paylaşım servisinde
+      veya platformda dağıtmak, yeniden yüklemek, aynalamak (mirror) veya
+      paketleyip paylaşmak;
+  (c) TİCARİ FAALİYET: Yazılımı, kodlarını, kurulum dosyalarını veya markasını
+      doğrudan ya da dolaylı herhangi bir ticari faaliyette, ücretli hizmette,
+      reklam gelirli dağıtımda veya ticari ürün paketlerinde kullanmak;
+  (d) TÜREV ÜRÜN VE YENİDEN MARKALAMA: Yazılımı değiştirerek yeni bir sürüm,
+      dağıtım amaçlı fork, yeniden markalanmış (rebrand) uygulama veya türev
+      ürün oluşturmak ve yayımlamak;
+  (e) BİLDİRİMLERİ KALDIRMA: Yazılım içindeki telif hakkı, lisans, logo veya
+      üçüncü parti atıf bildirimlerini silmek veya gizlemek.
+
+5. HAKLARIN SAKLI TUTULMASI
+Burada açıkça verilmeyen tüm haklar Emir Can (1emircanturan) tarafından saklı
+tutulur. İzinsiz kopyalama, dağıtım, değiştirme veya ticari kullanım telif
+hakkı ihlali teşkil eder; DMCA kaldırma talepleri ve ilgili mevzuat kapsamında
+hukuki işlem başlatılabilir.
+
+6. GARANTİ REDDİ VE SORUMLULUK SINIRLAMASI
+YAZILIM "OLDUĞU GİBİ" (AS IS) SUNULMAKTADIR VE HİÇBİR AÇIK VEYA ZIMNİ GARANTİ
+VERİLMEZ. YAZILIMIN KULLANIMINDAN DOĞABİLECEK HER TÜRLÜ TEKNİK VE HUKUKİ
+SORUMLULUK YALNIZCA KULLANICIYA AİTTİR.

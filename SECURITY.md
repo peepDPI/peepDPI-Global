@@ -1,58 +1,81 @@
-# Security Policy — peepDPI Global
+# Security Policy: peepDPI Global
 
-The security, transparency, and privacy of **peepDPI Global** are core design priorities. Because peepDPI interacts with Windows network settings, DNS-over-HTTPS (DoH), and the open-source `WinDivert` kernel driver, we treat every vulnerability report seriously.
+peepDPI works with your network connection and needs administrator permission, so we take security seriously. This page explains which versions get security fixes, how to report a problem privately, and how peepDPI protects you.
 
 ---
 
 ## Supported Versions
 
-Only the latest stable release is actively supported with security updates:
-
-| Version | Security Support |
+| Version | Security fixes |
 | :--- | :--- |
-| `v1.1.x` (Latest) | ✅ Supported |
-| `v1.0.x` | ❌ Please update to v1.1.0 or later |
-| Older / Unofficial Builds | ❌ Not supported |
+| `1.1.x` (latest) | ✅ Supported |
+| `1.0.x` | ❌ Please update to v1.1.0 or later |
+| Older or unofficial builds | ❌ Not supported |
+
+Always use the latest version from [GitHub Releases](https://github.com/peepDPI/peepDPI-Global/releases/latest).
 
 ---
 
-## Reporting a Vulnerability (Private Disclosure)
+## Reporting a Vulnerability
 
-**Please do NOT report security vulnerabilities in public GitHub Issues or pull requests.**
+**Please don't report security problems in public issues.** Report them privately instead:
 
-Report suspected vulnerabilities privately via:
-
-- **GitHub Private Vulnerability Reporting:** [Report a vulnerability](https://github.com/peepDPI/peepDPI-Global/security/advisories/new)
+- **Private report on GitHub:** [Report a vulnerability](https://github.com/peepDPI/peepDPI-Global/security/advisories/new)
 - **Email:** `info@peepdpi.com`
 
-Please include:
-1. Affected version (`peepDPI Global v1.x.x`) and Windows version/build.
-2. Clear reproduction steps or proof-of-concept.
-3. Expected security impact (e.g., command injection, privilege escalation, update integrity bypass).
+If you can, please include:
+- the peepDPI Global version and your Windows version (`x64` / `x86`)
+- step-by-step instructions to reproduce the problem
+- what an attacker could do with it (for example: run commands, gain administrator rights, install a fake update)
+- a suggested fix, if you have one
 
-We aim to acknowledge reports within **72 hours**.
-
----
-
-## Security & Privacy Architecture
-
-- **Zero Telemetry:** peepDPI does not collect analytics, usage metrics, browsing history, or crash dumps.
-- **Strictly On-Demand Network Calls:**
-  - **Update Checks:** Contacts only `api.github.com/repos/peepDPI/peepDPI-Global/releases` (can be disabled in Settings).
-  - **Automatic Updates:** Downloads installers exclusively from `github.com/peepDPI/peepDPI-Global/releases/download/...` and verifies the exact SHA-256 hash against `SHA256SUMS.txt` before execution. Since v1.1.0 the updater fails closed: if `SHA256SUMS.txt` is missing, unreadable, or has no entry for the installer, the update is cancelled and nothing is run.
-  - **ISP Advisor (Optional):** Only queries public ASN metadata (`ipwho.is` / `ipapi.co`) when the user explicitly clicks **Detect ISP**. Your public IP address is never logged or persisted to disk.
-  - **DNS Speed Benchmark (Optional):** Sends standard RFC 1035 UDP DNS queries for `example.com` directly to well-known public resolvers only when clicked.
-- **Command Injection Protection:** All custom CLI profile flags, domain blacklist entries, and Windows adapter DNS inputs are validated by strict allowlists before launching `goodbyedpi.exe` or PowerShell/netsh commands.
-- **Masked Bug Reports:** Optional diagnostics and logs in the in-app Bug Report screen default to OFF and automatically scrub Windows usernames (`C:\Users\<USER>\...`).
+### What happens next
+1. **Within 72 hours:** we confirm we've received your report.
+2. **Review:** we reproduce the problem and decide how serious it is.
+3. **Fix:** we publish a new version on [Releases](https://github.com/peepDPI/peepDPI-Global/releases) with `SHA256SUMS.txt`, then describe the issue publicly once the fix is out.
 
 ---
 
-## Verifying Official Downloads
+## How peepDPI Protects You
 
-Verify any downloaded setup or portable archive against the official `SHA256SUMS.txt` attached to each GitHub Release:
+### Privacy
+- **No tracking:** no analytics, usage data, device IDs or crash reports are collected or sent anywhere.
+- **Your data stays on your PC:** settings, profiles and lists are stored only in `%APPDATA%\peepDPI`.
+
+### When peepDPI connects to the internet
+peepDPI only goes online for these reasons:
+- **Update checks:** only to `api.github.com/repos/peepDPI/peepDPI-Global/releases`. You can turn automatic checks off in **Settings → Updates & About**.
+- **Detect My ISP:** only when you click it. It looks up your provider at `ipwho.is` (or `ipapi.co` as a fallback). Your IP address is never saved.
+- **DNS speed test:** only when you click it. It sends standard DNS queries for `example.com` to well-known public DNS services.
+- **Connection and profile tests:** only to the test sites you choose.
+
+### Updates
+- Updates are downloaded only from `github.com/peepDPI/peepDPI-Global/releases/download/…`.
+- Before installing, the downloaded file is compared with the official `SHA256SUMS.txt` published with the release. **Since v1.1.0**, if that file is missing, can't be read, or doesn't match, the update is cancelled and nothing is run.
+- The app window can only load peepDPI's own built-in files and can't connect to outside websites (Content Security Policy).
+
+### Safe handling of your input
+- Custom profile settings, Blacklist domains and DNS addresses are checked against strict allow-lists before use.
+- GoodbyeDPI is started directly, without a command shell. Windows settings changes (DNS, encrypted DNS, Defender exclusions) only ever receive values that have passed these checks.
+
+### Changes to your system only when you ask
+- The **Windows Defender Exclusion Helper** only adds peepDPI's own verified folder, and always asks first.
+- **Encrypted DNS** and **Emergency Network Recovery** only run when you start them.
+
+### Private bug reports
+- **Report Bug** opens a pre-filled form in your browser; nothing is sent until you submit it.
+- Logs and diagnostics are off by default, and your Windows username is hidden (`C:\Users\<USER>\…`).
+
+---
+
+## Antivirus Warnings & Verifying Downloads
+
+peepDPI uses **WinDivert** (`WinDivert.dll`, `WinDivert64.sys`), a digitally signed open-source network driver. Because it works with network traffic, some antivirus programs flag it by mistake.
+
+To check that your download is the official, unmodified file, run this in PowerShell and compare the result with `SHA256SUMS.txt` on the [release page](https://github.com/peepDPI/peepDPI-Global/releases/latest):
 
 ```powershell
 Get-FileHash .\peepDPI-Global_1.1.0_x64-setup.exe -Algorithm SHA256
 ```
 
-Download peepDPI Global **only** from [GitHub Releases](https://github.com/peepDPI/peepDPI-Global/releases) or [peepdpi.com](https://peepdpi.com).
+Only download peepDPI Global from [GitHub Releases](https://github.com/peepDPI/peepDPI-Global/releases) or [peepdpi.com](https://peepdpi.com). Bundled open-source components and their licenses are listed in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

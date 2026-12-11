@@ -6,6 +6,6 @@ contact_links:
   - name: Private Security Vulnerability Report
     url: https://github.com/peepDPI/peepDPI-Global/security/advisories/new
     about: Report security vulnerabilities privately instead of opening a public issue.
-  - name: peepDPI Global Wiki & Troubleshooting Guide
-    url: https://github.com/peepDPI/peepDPI-Global/wiki
-    about: Installation, Global DPI profiles, Blacklist, DNS Benchmark, DoH, and FAQ.
+  - name: peepDPI Global Help & Common Questions
+    url: https://github.com/peepDPI/peepDPI-Global#common-questions
+    about: Installation, choosing a profile, antivirus warnings, and fixing connection problems.

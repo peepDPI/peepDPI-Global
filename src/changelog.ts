@@ -1,12 +1,29 @@
 import type { GithubRelease } from "./types";
 
-export const APP_VERSION = "1.1.0";
+export const APP_VERSION = "1.1.1";
 export const IS_GLOBAL_EDITION = true;
 export const GITHUB_REPO_SLUG = "peepDPI/peepDPI-Global";
 export const GITHUB_REPO_URL = `https://github.com/${GITHUB_REPO_SLUG}`;
 export const GITHUB_RELEASES_URL = `${GITHUB_REPO_URL}/releases`;
 
 export const FALLBACK_RELEASES: GithubRelease[] = [
+  {
+    tagName: "v1.1.1",
+    name: "peepDPI Global v1.1.1 — Tidier Screens",
+    body: [
+      "### What's New",
+      "- **Tidier screens:** Settings, Diagnostics and Adapter DNS are now split into clear tabs, so each screen shows one topic at a time instead of one long page.",
+      "- **Settings:** startup, hotkey and notifications are under **Startup & Hotkey**. Wi-Fi rules, app detection and backup profiles now have their own **Smart Rules** tab.",
+      "- **Diagnostics:** four tabs: System Check, Recovery & Security, Discord & Browser, and Live Logs. The System Check tab shows how many checks need your attention.",
+      "- **Adapter DNS:** choose your network adapter at the top, then switch between Encrypted DNS (DoH), Standard DNS and DNS Benchmark.",
+      "",
+      "Nothing was removed: every option is still there, just easier to find. Your settings, profiles and blacklist stay exactly as they were.",
+    ].join("\n"),
+    publishedAt: "2026-12-12T12:00:00Z",
+    htmlUrl: `${GITHUB_RELEASES_URL}/tag/v1.1.1`,
+    prerelease: false,
+    assets: [],
+  },
   {
     tagName: "v1.1.0",
     name: "peepDPI Global v1.1.0 — Safer Automatic Updates",

@@ -78,4 +78,4 @@ To check that your download is the official, unmodified file, run this in PowerS
 Get-FileHash .\peepDPI-Global_1.1.1_x64-setup.exe -Algorithm SHA256
 ```
 
-Only download peepDPI Global from [GitHub Releases](https://github.com/peepDPI/peepDPI-Global/releases) or [peepdpi.com](https://peepdpi.com). Bundled open-source components and their licenses are listed in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+Only download peepDPI Global from [GitHub Releases](https://github.com/peepDPI/peepDPI-Global/releases) or [peepdpi.com/en](https://peepdpi.com/en). Bundled open-source components and their licenses are listed in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

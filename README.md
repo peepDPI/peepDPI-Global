@@ -10,7 +10,7 @@
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20(64--bit)-111111?style=flat-square&labelColor=000000)](https://github.com/peepDPI/peepDPI-Global/releases/latest)
 [![Telemetry](https://img.shields.io/badge/Telemetry-None-111111?style=flat-square&labelColor=000000)](SECURITY.md)
 
-**Website:** [peepdpi.com](https://peepdpi.com) · **In Turkey?** Use the [Turkey Edition](https://github.com/peepDPI/peepDPI-Turkey), which has profiles made for Turkish internet providers.
+**Website:** [peepdpi.com/en](https://peepdpi.com/en) · **In Turkey?** Use the [Turkey Edition](https://github.com/peepDPI/peepDPI-Turkey), which has profiles made for Turkish internet providers.
 
 </div>
 
@@ -40,7 +40,7 @@ Some internet providers block or slow down websites and apps such as Discord, Ro
 
 **Prefer not to install?** Download **`peepDPI-Global_1.1.1_x64_portable.zip`**, extract it to any folder and run `peepdpi.exe` as administrator.
 
-> Only download peepDPI from this GitHub page or [peepdpi.com](https://peepdpi.com). Copies from other sites may be modified.
+> Only download peepDPI from this GitHub page or [peepdpi.com/en](https://peepdpi.com/en). Copies from other sites may be modified.
 
 <details>
 <summary><b>Optional: check that your download is genuine</b></summary>

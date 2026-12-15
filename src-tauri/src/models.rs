@@ -618,3 +618,4 @@ pub struct DiscordVoiceReport {
     pub recommendation_tr: String,
     pub recommendation_en: String,
 }
+

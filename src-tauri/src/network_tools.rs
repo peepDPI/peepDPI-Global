@@ -252,6 +252,7 @@ fn probe_udp_stun() -> VoiceCheckItem {
         let mut buf = [0u8; 256];
         if let Ok(n) = sock.recv(&mut buf) {
             let elapsed = start.elapsed().as_millis() as u64;
+            // Valid STUN Binding Success Response starts with 0x01 0x01 and magic cookie
             if n >= 20
                 && buf[0] == 0x01
                 && buf[1] == 0x01

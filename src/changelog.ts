@@ -1,12 +1,26 @@
 import type { GithubRelease } from "./types";
 
-export const APP_VERSION = "1.1.1";
+export const APP_VERSION = "1.1.2";
 export const IS_GLOBAL_EDITION = true;
 export const GITHUB_REPO_SLUG = "peepDPI/peepDPI-Global";
 export const GITHUB_REPO_URL = `https://github.com/${GITHUB_REPO_SLUG}`;
 export const GITHUB_RELEASES_URL = `${GITHUB_REPO_URL}/releases`;
 
 export const FALLBACK_RELEASES: GithubRelease[] = [
+  {
+    tagName: "v1.1.2",
+    name: "peepDPI Global v1.1.2 — Safer Links",
+    body: [
+      "### What's New",
+      "- **Safer link opening:** links you open from inside peepDPI (Release Notes, download links, Report a Bug and similar) now open only if the address really points to an official peepDPI page: peepDPI's pages on GitHub or peepdpi.com. Links that look like the official address but lead to a different site are not opened.",
+      "",
+      "Nothing changes in how peepDPI connects. Your settings, profiles and blacklist stay exactly as they were.",
+    ].join("\n"),
+    publishedAt: "2026-12-15T18:00:00Z",
+    htmlUrl: `${GITHUB_RELEASES_URL}/tag/v1.1.2`,
+    prerelease: false,
+    assets: [],
+  },
   {
     tagName: "v1.1.1",
     name: "peepDPI Global v1.1.1 — Tidier Screens",
